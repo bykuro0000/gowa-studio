@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Build & extension packaging outputs
+dist/
+chrome-extension/
+/manifest.json
+public/*.zip
+
+# Tauri build & downloaded native binaries
+src-tauri/target/
+src-tauri/gen/
+src-tauri/resources/extension/*.zip
+src-tauri/resources/waha-bundle/*
+!src-tauri/resources/waha-bundle/README.txt
+
+# Local runtime state & secrets
+.data/
+.env
+.env.local
+.env.*.local
+*.log
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

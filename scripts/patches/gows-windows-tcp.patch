@@ -1,0 +1,32 @@
+--- a/src/main.go
++++ b/src/main.go
+@@ -2,6 +2,7 @@ package main
+ 
+ import (
+ 	"net"
++	"strings"
+ 	"os"
+ 	"os/signal"
+ 	"syscall"
+@@ -22,13 +23,21 @@ import (
+ )
+ 
+ func listenSocket(log waLog.Logger, path string) *net.Listener {
+ 	log.Infof("Server is listening on %s", path)
++	if strings.HasPrefix(path, "tcp://") {
++		addr := strings.TrimPrefix(path, "tcp://")
++		listener, err := net.Listen("tcp", addr)
++		if err != nil {
++			log.Errorf("Failed to listen TCP: %v", err)
++		}
++		return &listener
++	}
+ 	// Force remove the socket file
+ 	_ = os.Remove(path)
+ 	// Listen on a specified port
+ 	listener, err := net.Listen("unix", path)
+ 	if err != nil {
+ 		log.Errorf("Failed to listen: %v", err)
+ 	}
+ 	return &listener
+ }

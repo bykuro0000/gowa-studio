@@ -1,0 +1,39 @@
+name: Feature Request
+description: Suggest an improvement or new open-source capability for GoWa Studio
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Feature Area
+      options:
+        - WAHA GOWS API Coverage
+        - 24/7 Automation Daemon / CRM
+        - Desktop App (Tauri / Tray / Installer)
+        - Chrome Extension (Side Panel / Pairing / Tab Revolver)
+        - Notes / Schedule / Tasks & Alarms
+        - Documentation / Developer Experience
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the UI, API endpoint, or behavior you envision.
+    validations:
+      required: true
+  - type: checkboxes
+    id: oss_fit
+    attributes:
+      label: Open-Source Alignment
+      options:
+        - label: This feature uses public APIs / local storage and requires no private site scraping.
+          required: true

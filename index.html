@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0D0F12" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="color-scheme" content="light dark" />
+    <title>GoWa Studio — WAHA GOWS Desktop & Productivity Workspace</title>
+    <meta name="description" content="GoWa Studio — Workspace open-source untuk catatan cepat, jadwal & alarm, serta antarmuka desktop & ekstensi Chrome lengkap untuk WAHA GOWS 24/7 tanpa Docker." />
+    <meta property="og:title" content="GoWa Studio — WAHA GOWS Desktop & Productivity Workspace" />
+    <meta property="og:description" content="GoWa Studio — Workspace open-source untuk catatan cepat, jadwal & alarm, serta antarmuka desktop & ekstensi Chrome lengkap untuk WAHA GOWS 24/7 tanpa Docker." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="preconnect" href="https://docs.google.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <script vite-ignore src="./theme-init.js"></script>
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+      html.theme-light {
+        color-scheme: light;
+      }
+      html.theme-dark {
+        color-scheme: dark;
+      }
+      html, body, #root {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        min-height: 100%;
+        background-color: #0D0F12;
+        color: #E2E8F0;
+      }
+      html.theme-light, 
+      html.theme-light body, 
+      html.theme-light #root {
+        background-color: #F1F5F9 !important;
+        color: #0F172A !important;
+      }
+      /* Responsive Fluid Fullscreen / Expanded Mode */
+      html.is-extension-expanded,
+      html.is-extension-expanded body,
+      html.is-extension-expanded #root,
+      html:not(.is-extension-popup):not(.is-extension-sidebar),
+      html:not(.is-extension-popup):not(.is-extension-sidebar) body,
+      html:not(.is-extension-popup):not(.is-extension-sidebar) #root {
+        width: 100% !important;
+        min-width: 100% !important;
+        max-width: 100% !important;
+        height: 100% !important;
+        min-height: 100vh !important;
+        min-height: 100dvh !important;
+        overflow-x: hidden !important;
+        display: flex !important;
+        flex-direction: column !important;
+      }
+      /* Chrome Extension Popup (fixed 400x600 strictly when in popup mode) */
+      html.is-extension-popup,
+      html.is-extension-popup body,
+      html.is-extension-popup #root {
+        width: 400px !important;
+        min-width: 400px !important;
+        max-width: 400px !important;
+        height: 600px !important;
+        min-height: 600px !important;
+        max-height: 600px !important;
+        overflow: hidden !important;
+        display: flex !important;
+        flex-direction: column !important;
+      }
+      /* Chrome Extension Sidebar (fills side panel height 100vh and responsive width) */
+      html.is-extension-sidebar,
+      html.is-extension-sidebar body,
+      html.is-extension-sidebar #root {
+        width: 100% !important;
+        min-width: 100% !important;
+        max-width: 100% !important;
+        height: 100vh !important;
+        min-height: 100vh !important;
+        max-height: 100vh !important;
+        overflow: hidden !important;
+        display: flex !important;
+        flex-direction: column !important;
+      }
+    </style>
+  </head>
+  <body class="bg-[#0D0F12] text-[#E2E8F0] font-sans antialiased selection:bg-blue-600/30 selection:text-white">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

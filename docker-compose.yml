@@ -1,0 +1,33 @@
+# ==============================================================================
+# GoWa Studio — Optional Docker Compose for WAHA (WhatsApp HTTP API) GOWS Engine
+# Repository Resmi WAHA: https://github.com/devlikeapro/waha
+# Dokumentasi WAHA: https://waha.devlike.pro/
+# ==============================================================================
+
+services:
+  waha:
+    image: devlikeapro/waha:latest
+    container_name: gowa_studio_waha
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      # Menggunakan engine GOWS (Golang WebSocket, ringan ~200 MB RAM, tanpa Chromium)
+      - WHATSAPP_DEFAULT_ENGINE=GOWS
+      - WHATSAPP_CORS=true
+      - WAHA_LOG_LEVEL=info
+      - WAHA_ZIP_LOGS=false
+      - WAHA_PRINT_QR=true
+      - WAHA_GOWS_DEVICE_REQUIRE_FULL_SYNC=false
+      - WAHA_GOWS_DEVICE_HISTORY_SYNC_FULL_SYNC_DAYS_LIMIT=30
+      # Webhook URL opsional jika ingin pesan masuk otomatis diterima backend GoWa Studio lokal
+      # - WHATSAPP_HOOK_URL=http://host.docker.internal:3030/api/waha/webhook
+    volumes:
+      # Menyimpan sesi login WhatsApp agar tidak perlu scan QR ulang saat container direstart
+      - waha_sessions:/app/.sessions
+
+volumes:
+  waha_sessions:
+    driver: local

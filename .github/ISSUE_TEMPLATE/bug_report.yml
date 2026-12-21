@@ -1,0 +1,51 @@
+name: Bug Report
+description: Report a bug in GoWa Studio (Desktop App, WAHA GOWS UI, Automation Daemon, or Chrome Extension)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please check existing issues before opening a new one, and never include real WhatsApp session files, API keys, or personal phone numbers.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected Component
+      options:
+        - Desktop App (Windows .exe)
+        - Desktop App (Linux .AppImage / .deb)
+        - Linux Headless Systemd Service
+        - Chrome Extension (MV3 Side Panel)
+        - WAHA GOWS Engine / Bundler
+        - Notes / Schedule / Tasks & Alarms
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: GoWa Studio Version & OS
+      placeholder: "e.g., v1.0.0 on Ubuntu 24.04 / Windows 11 / Chrome 131"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Describe the bug
+      description: A clear and concise description of what went wrong.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open Desktop & GOWS Hub
+        2. Click '...'
+        3. See error
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or screenshots (redact sensitive info)
+      render: shell

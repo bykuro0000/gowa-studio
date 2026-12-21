@@ -1,0 +1,32 @@
+# Third-Party Licenses & Legal Notices — GoWa Studio
+
+GoWa Studio is licensed under the **Apache License 2.0** (`LICENSE`).
+When distributing desktop installers or bundling engine artifacts, the following upstream components and licenses apply:
+
+---
+
+## 1. Core Bundled / Upstream Components
+
+| Component | Upstream Repository / Source | License | Notes |
+| --- | --- | --- | --- |
+| **GoWa Studio** | This repository | **Apache-2.0** | Desktop Shell, Express Daemon, Slim MV3 Extension, Productivity & WAHA UI |
+| **WAHA Core** | `devlikeapro/waha` (pinned release ref `2026.6.1`) | **Apache-2.0** | REST API Orchestrator & Swagger Gateway |
+| **GOWS Plus** | `devlikeapro/gows-plus` (`v1.0.50`) | **Apache-2.0** | Native Go gRPC WebSocket WhatsApp Engine (~200 MB RAM, no Chromium) |
+| **whatsmeow** | `go.mau.fi/whatsmeow` (linked by `gows-plus`) | **MPL-2.0** | Go WhatsApp Web Multidevice library |
+| **FFmpeg (LGPL builds)** | `BtbN/FFmpeg-Builds` (`*-lgpl`) | **LGPL-2.1+** | External CLI process invoked for OPUS voice notes & media conversion (never GPL builds) |
+| **Node.js** | `nodejs.org` | **MIT** | Portable JavaScript runtime bundled for desktop backend execution |
+| **Tauri v2** | `tauri-apps/tauri` | **Apache-2.0 OR MIT** | Native desktop application wrapper, tray icon, and OS installers |
+| **React, Vite, Express, Tailwind CSS, Lucide, Zod, JSZip** | Respective NPM Maintainers | **MIT / ISC** | Frontend UI framework and Express backend dependencies |
+
+---
+
+## 2. Compliance Notes for Bundled Installers
+
+- **FFmpeg License Boundary**: `scripts/bundle-waha-engine.mjs` exclusively downloads **LGPL** static builds (`*-lgpl.zip` / `*-lgpl.tar.xz`) from `BtbN/FFmpeg-Builds` and invokes FFmpeg strictly as an external subprocess. No GPL-licensed static builds are included.
+- **Tauri & Rust Crates**: Native OS WebViews (WebView2 on Windows, WebKitGTK on Linux) are dynamically linked by the operating system.
+
+---
+
+## 3. Unofficial WhatsApp Disclaimer
+
+This project is an independent open-source tool built around WAHA Core & GOWS (`whatsmeow`). It is **not affiliated with, endorsed by, or sponsored by WhatsApp LLC or Meta Platforms, Inc.** Use responsibly in accordance with applicable laws and WhatsApp's Terms of Service. Users assume full responsibility for their automation workflows and account compliance.
