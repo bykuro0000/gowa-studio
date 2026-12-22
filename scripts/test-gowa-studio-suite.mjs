@@ -85,7 +85,9 @@ async function main() {
 
   const originalFetch = globalThis.fetch;
   const localMemStorage = createMemoryStorage();
+  const sessionMemStorage = createMemoryStorage();
   globalThis.localStorage = localMemStorage;
+  globalThis.sessionStorage = sessionMemStorage;
   if (!globalThis.window) {
     globalThis.window = globalThis;
   }
@@ -461,12 +463,110 @@ async function main() {
       unsub();
     });
 
+    await checkAsync('pinStorage stores salted sha256 digests, auto-migrates legacy plaintext, and enforces lockout', async () => {
+      localMemStorage.removeItem('catatan_app_pin_v1');
+      sessionMemStorage.clear();
+
+      const pinMod = await import('../src/utils/pinStorage.ts');
+      const digestPattern = /^sha256\$[0-9a-f]{32}\$[0-9a-f]{64}$/;
+
+      // Default PIN works before any custom PIN is saved
+      assert.equal(pinMod.isUsingDefaultPin(), true);
+      assert.equal(pinMod.verifyPin('123456'), true);
+      assert.equal(pinMod.verifyPin('654321'), false);
+
+      // Saving a new PIN stores salted sha256 digest and NEVER plaintext
+      assert.equal(pinMod.saveStoredPin('654321'), true);
+      const savedDigest = localMemStorage.getItem(pinMod.STORAGE_PIN_KEY);
+      assert.ok(typeof savedDigest === 'string' && digestPattern.test(savedDigest), 'PIN must be stored as sha256$<32-hex>$<64-hex>');
+      assert.equal(savedDigest.includes('654321'), false, 'Stored PIN digest must never contain plaintext PIN');
+      assert.equal(pinMod.verifyPin('654321'), true);
+      assert.equal(pinMod.verifyPin('123456'), false);
+      assert.equal(pinMod.isUsingDefaultPin(), false);
+
+      // Re-saving generates a fresh random salt
+      assert.equal(pinMod.saveStoredPin('654321'), true);
+      const reSavedDigest = localMemStorage.getItem(pinMod.STORAGE_PIN_KEY);
+      assert.ok(typeof reSavedDigest === 'string' && digestPattern.test(reSavedDigest));
+      assert.notEqual(reSavedDigest, savedDigest, 'Each PIN save should use a fresh random salt');
+      assert.equal(pinMod.verifyPin('654321'), true);
+
+      // Legacy plaintext PIN in localStorage transparently migrates to sha256 digest on verification
+      localMemStorage.setItem(pinMod.STORAGE_PIN_KEY, '246810');
+      assert.equal(pinMod.verifyPin('246810'), true);
+      const migratedDigest = localMemStorage.getItem(pinMod.STORAGE_PIN_KEY);
+      assert.ok(typeof migratedDigest === 'string' && digestPattern.test(migratedDigest), 'Legacy plaintext PIN must auto-migrate to sha256 digest');
+      assert.notEqual(migratedDigest, '246810');
+      assert.equal(pinMod.verifyPin('246810'), true);
+      assert.equal(pinMod.verifyPin('123456'), false);
+
+      // Legacy plaintext PIN in chrome.storage.local transparently migrates on sync
+      const prevChrome = globalThis.chrome;
+      const extStore = { [pinMod.STORAGE_PIN_KEY]: '135791' };
+      try {
+        globalThis.chrome = {
+          storage: {
+            local: {
+              get(_keys, cb) {
+                cb({ ...extStore });
+              },
+              set(obj) {
+                Object.assign(extStore, obj);
+              },
+              remove(keys) {
+                for (const k of keys) delete extStore[k];
+              },
+            },
+          },
+        };
+        const syncedDigest = await pinMod.syncPinFromExtensionStorage();
+        assert.ok(typeof syncedDigest === 'string' && digestPattern.test(syncedDigest), 'Extension plaintext PIN must migrate to sha256 digest');
+        assert.ok(digestPattern.test(extStore[pinMod.STORAGE_PIN_KEY]), 'chrome.storage.local plaintext key must be overwritten with digest');
+        assert.equal(localMemStorage.getItem(pinMod.STORAGE_PIN_KEY), syncedDigest);
+        assert.equal(pinMod.verifyPin('135791'), true);
+        assert.equal(pinMod.verifyPin('246810'), false);
+      } finally {
+        if (prevChrome === undefined) {
+          delete globalThis.chrome;
+        } else {
+          globalThis.chrome = prevChrome;
+        }
+      }
+
+      // 5 consecutive failed attempts trigger session lockout via verifyPinWithLockout
+      pinMod.resetPinLockout();
+      for (let attempt = 1; attempt < pinMod.PIN_MAX_FAILED_ATTEMPTS; attempt += 1) {
+        const res = pinMod.verifyPinWithLockout('000000');
+        assert.equal(res.valid, false);
+        assert.equal(res.lockout.locked, false);
+        assert.equal(res.lockout.failedAttempts, attempt);
+      }
+      const fifth = pinMod.verifyPinWithLockout('000000');
+      assert.equal(fifth.valid, false);
+      assert.equal(fifth.lockout.locked, true);
+      assert.equal(fifth.lockout.failedAttempts, pinMod.PIN_MAX_FAILED_ATTEMPTS);
+      assert.ok(fifth.lockout.remainingMs > 0);
+
+      // Even the correct PIN is rejected while lockout is active
+      const duringLockout = pinMod.verifyPinWithLockout('135791');
+      assert.equal(duringLockout.valid, false);
+      assert.equal(duringLockout.lockout.locked, true);
+
+      // Reset clears lockout and restores hashed default PIN (never plaintext)
+      pinMod.resetPinToDefault();
+      assert.equal(pinMod.getPinLockoutState().locked, false);
+      assert.equal(pinMod.isUsingDefaultPin(), true);
+      const resetDigest = localMemStorage.getItem(pinMod.STORAGE_PIN_KEY);
+      assert.ok(typeof resetDigest === 'string' && digestPattern.test(resetDigest));
+      assert.notEqual(resetDigest, pinMod.DEFAULT_PIN);
+    });
+
     // =========================================================================
     // 6. SLIM CHROME EXTENSION MV3 CHECKS
     // =========================================================================
     console.log('[6/8] Slim Chrome Extension MV3 Verification');
 
-    check('public/manifest.json and public/background.js satisfy Option 1 slim MV3 boundary', () => {
+    check('public/manifest.json, public/background.js, and index.html satisfy Option 1 slim MV3 & offline hardening boundary', () => {
       const mfPath = path.join(ROOT_DIR, 'public/manifest.json');
       const mfRaw = fs.readFileSync(mfPath, 'utf-8');
       const mf = JSON.parse(mfRaw);
@@ -475,10 +575,20 @@ async function main() {
       assert.equal(mf.content_scripts, undefined, 'Extension must have zero content_scripts');
       assert.equal(mf.permissions.includes('scripting'), false);
       assert.equal(mf.permissions.includes('activeTab'), false);
+      assert.equal(mf.permissions.includes('tabs'), false, 'tabs must not be a mandatory permission');
+      assert.equal(mf.permissions.includes('clipboardRead'), false, 'clipboardRead must not be a mandatory permission');
+      assert.ok(Array.isArray(mf.optional_permissions), 'manifest.json must declare optional_permissions');
+      assert.ok(mf.optional_permissions.includes('tabs'), 'optional_permissions must include tabs');
+      assert.ok(mf.optional_permissions.includes('clipboardRead'), 'optional_permissions must include clipboardRead');
       const waHost = ['web', 'whatsapp', 'com'].join('.');
       const silHost = ['sil', 'nurulfikri', 'id'].join('.');
       assert.equal(mfRaw.includes(waHost), false);
       assert.equal(mfRaw.includes(silHost), false);
+
+      const indexHtmlPath = path.join(ROOT_DIR, 'index.html');
+      const indexHtmlRaw = fs.readFileSync(indexHtmlPath, 'utf-8');
+      assert.equal(indexHtmlRaw.includes('fonts.googleapis.com'), false, 'index.html must not request Google Fonts CSS');
+      assert.equal(indexHtmlRaw.includes('fonts.gstatic.com'), false, 'index.html must not preconnect to Google Fonts CDN');
 
       const bgPath = path.join(ROOT_DIR, 'public/background.js');
       execFileSync('node', ['--check', bgPath], { stdio: 'pipe' });

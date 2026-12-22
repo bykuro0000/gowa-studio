@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { 
   Lock, 
   ShieldCheck, 
@@ -15,7 +15,16 @@ import {
   Moon
 } from 'lucide-react';
 import { ViewMode } from '../types';
-import { verifyPin, setAppUnlocked, DEFAULT_PIN } from '../utils/pinStorage';
+import {
+  verifyPinWithLockout,
+  getPinLockoutState,
+  isUsingDefaultPin,
+  syncPinFromExtensionStorage,
+  setAppUnlocked,
+  DEFAULT_PIN,
+  PIN_MAX_FAILED_ATTEMPTS,
+  PinLockoutState,
+} from '../utils/pinStorage';
 import {
   AppThemeMode,
   getStoredTheme,
@@ -45,21 +54,44 @@ export const PinGateway: React.FC<PinGatewayProps> = ({
   const [isSuccess, setIsSuccess] = useState<boolean>(false);
   const [themeMode, setThemeMode] = useState<AppThemeMode>(() => getStoredTheme());
   const isLight = themeMode === 'light';
-  const isDefaultPinActive = useMemo(() => verifyPin(DEFAULT_PIN), []);
+  const [isDefaultPinActive, setIsDefaultPinActive] = useState<boolean>(() => isUsingDefaultPin());
+  const [lockoutState, setLockoutState] = useState<PinLockoutState>(() => getPinLockoutState());
+  const isLocked = lockoutState.locked;
 
   const pinRef = useRef(pin);
   pinRef.current = pin;
   const isSuccessRef = useRef(isSuccess);
   isSuccessRef.current = isSuccess;
+  const isLockedRef = useRef(isLocked);
+  isLockedRef.current = isLocked;
   const unlockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const shakeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
+    let active = true;
+    void syncPinFromExtensionStorage().then(() => {
+      if (active) {
+        setIsDefaultPinActive(isUsingDefaultPin());
+      }
+    });
     return () => {
+      active = false;
       if (unlockTimerRef.current !== null) clearTimeout(unlockTimerRef.current);
       if (shakeTimerRef.current !== null) clearTimeout(shakeTimerRef.current);
     };
   }, []);
+
+  useEffect(() => {
+    if (!lockoutState.locked) return;
+    const timer = setInterval(() => {
+      const next = getPinLockoutState();
+      setLockoutState(next);
+      if (!next.locked) {
+        setErrorMsg('');
+      }
+    }, 500);
+    return () => clearInterval(timer);
+  }, [lockoutState.locked]);
 
   useEffect(() => {
     applyThemeToDocument(themeMode);
@@ -87,7 +119,10 @@ export const PinGateway: React.FC<PinGatewayProps> = ({
   const handleCheckPin = useCallback((currentPin: string) => {
     if (currentPin.length !== 6) return;
 
-    if (verifyPin(currentPin)) {
+    const { valid, lockout } = verifyPinWithLockout(currentPin);
+    setLockoutState(lockout);
+
+    if (valid) {
       setIsSuccess(true);
       setErrorMsg('');
       setAppUnlocked(true);
@@ -97,7 +132,13 @@ export const PinGateway: React.FC<PinGatewayProps> = ({
       }, 400);
     } else {
       setIsShaking(true);
-      setErrorMsg('PIN salah! Silakan coba lagi.');
+      if (lockout.locked) {
+        const secs = Math.max(1, Math.ceil(lockout.remainingMs / 1000));
+        setErrorMsg(`Terlalu banyak percobaan salah. Coba lagi dalam ${secs} detik.`);
+      } else {
+        const remaining = Math.max(0, PIN_MAX_FAILED_ATTEMPTS - lockout.failedAttempts);
+        setErrorMsg(`PIN salah! Silakan coba lagi (sisa percobaan: ${remaining}).`);
+      }
       if (shakeTimerRef.current !== null) clearTimeout(shakeTimerRef.current);
       shakeTimerRef.current = setTimeout(() => {
         setIsShaking(false);
@@ -108,7 +149,7 @@ export const PinGateway: React.FC<PinGatewayProps> = ({
   }, [onUnlockSuccess]);
 
   const handleAddDigit = useCallback((digit: string) => {
-    if (isSuccessRef.current || pinRef.current.length >= 6) return;
+    if (isSuccessRef.current || isLockedRef.current || pinRef.current.length >= 6) return;
     setErrorMsg('');
     const newPin = pinRef.current + digit;
     pinRef.current = newPin;
@@ -119,21 +160,26 @@ export const PinGateway: React.FC<PinGatewayProps> = ({
   }, [handleCheckPin]);
 
   const handleDeleteDigit = useCallback(() => {
-    if (isSuccessRef.current || pinRef.current.length === 0) return;
+    if (isSuccessRef.current || isLockedRef.current || pinRef.current.length === 0) return;
     setErrorMsg('');
     setPin((prev) => prev.slice(0, -1));
   }, []);
 
   const handleClearPin = useCallback(() => {
-    if (isSuccessRef.current) return;
+    if (isSuccessRef.current || isLockedRef.current) return;
     setErrorMsg('');
     setPin('');
   }, []);
 
   const handleQuickDefaultUnlock = () => {
+    if (isSuccessRef.current || isLockedRef.current) return;
     setPin(DEFAULT_PIN);
     handleCheckPin(DEFAULT_PIN);
   };
+
+  const activeErrorMsg = lockoutState.locked
+    ? `Terlalu banyak percobaan salah. Coba lagi dalam ${Math.max(1, Math.ceil(lockoutState.remainingMs / 1000))} detik.`
+    : errorMsg;
 
   // Keyboard Event Listener (bound once via refs)
   useEffect(() => {
@@ -151,7 +197,7 @@ export const PinGateway: React.FC<PinGatewayProps> = ({
       } else if (e.key === 'Escape' || e.key === 'c' || e.key === 'C') {
         e.preventDefault();
         handleClearPin();
-      } else if (e.key === 'Enter' && pinRef.current.length === 6) {
+      } else if (e.key === 'Enter' && pinRef.current.length === 6 && !isLockedRef.current) {
         e.preventDefault();
         handleCheckPin(pinRef.current);
       }
@@ -318,10 +364,10 @@ export const PinGateway: React.FC<PinGatewayProps> = ({
           </div>
 
           {/* Error Message Alert */}
-          {errorMsg && (
+          {activeErrorMsg && (
             <div className="w-full mb-4 p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2 animate-in fade-in duration-200">
               <AlertCircle className="w-4 h-4 shrink-0 text-rose-400" />
-              <span className="flex-1 font-medium">{errorMsg}</span>
+              <span className="flex-1 font-medium">{activeErrorMsg}</span>
             </div>
           )}
 
@@ -332,7 +378,7 @@ export const PinGateway: React.FC<PinGatewayProps> = ({
                 key={digit}
                 type="button"
                 onClick={() => handleAddDigit(digit)}
-                disabled={isSuccess}
+                disabled={isSuccess || isLocked}
                 className="h-14 min-h-[54px] touch-manipulation rounded-2xl bg-[#151821] hover:bg-[#1E2330] active:scale-95 border border-[#232938] hover:border-blue-500/40 text-lg font-bold text-zinc-100 flex items-center justify-center transition-all cursor-pointer shadow-sm disabled:opacity-50"
               >
                 {digit}
@@ -343,7 +389,7 @@ export const PinGateway: React.FC<PinGatewayProps> = ({
             <button
               type="button"
               onClick={handleClearPin}
-              disabled={isSuccess || pin.length === 0}
+              disabled={isSuccess || isLocked || pin.length === 0}
               className="h-14 min-h-[54px] touch-manipulation rounded-2xl bg-[#151821] hover:bg-zinc-800 active:scale-95 border border-[#232938] text-xs font-semibold text-zinc-400 hover:text-zinc-200 flex items-center justify-center transition-all cursor-pointer shadow-sm disabled:opacity-40"
               title="Bersihkan PIN"
             >
@@ -354,7 +400,7 @@ export const PinGateway: React.FC<PinGatewayProps> = ({
             <button
               type="button"
               onClick={() => handleAddDigit('0')}
-              disabled={isSuccess}
+              disabled={isSuccess || isLocked}
               className="h-14 min-h-[54px] touch-manipulation rounded-2xl bg-[#151821] hover:bg-[#1E2330] active:scale-95 border border-[#232938] hover:border-blue-500/40 text-lg font-bold text-zinc-100 flex items-center justify-center transition-all cursor-pointer shadow-sm disabled:opacity-50"
             >
               0
@@ -364,7 +410,7 @@ export const PinGateway: React.FC<PinGatewayProps> = ({
             <button
               type="button"
               onClick={handleDeleteDigit}
-              disabled={isSuccess || pin.length === 0}
+              disabled={isSuccess || isLocked || pin.length === 0}
               className="h-14 min-h-[54px] touch-manipulation rounded-2xl bg-[#151821] hover:bg-zinc-800 active:scale-95 border border-[#232938] text-zinc-400 hover:text-zinc-200 flex items-center justify-center transition-all cursor-pointer shadow-sm disabled:opacity-40"
               title="Hapus Digit Terakhir"
               aria-label="Hapus Digit Terakhir"
@@ -379,7 +425,8 @@ export const PinGateway: React.FC<PinGatewayProps> = ({
               <button
                 type="button"
                 onClick={handleQuickDefaultUnlock}
-                className="min-h-[40px] sm:min-h-0 text-xs text-blue-400 hover:text-blue-300 font-medium py-2 sm:py-1 px-3.5 sm:px-3 rounded-lg hover:bg-blue-500/10 transition-colors flex items-center gap-1.5 cursor-pointer"
+                disabled={isSuccess || isLocked}
+                className="min-h-[40px] sm:min-h-0 text-xs text-blue-400 hover:text-blue-300 font-medium py-2 sm:py-1 px-3.5 sm:px-3 rounded-lg hover:bg-blue-500/10 transition-colors flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
               >
                 <Unlock className="w-3.5 h-3.5" />
                 <span>Gunakan PIN Default (123456)</span>

@@ -169,6 +169,20 @@ async function setRevolverState(partial) {
   }
 }
 
+const TABS_PERMISSION_ERROR =
+  'Izin akses tab ("tabs") belum diberikan. Buka GoWa Studio → Tab Revolver lalu klik "Izinkan Akses Tab untuk Tab Revolver" terlebih dahulu.';
+
+async function hasTabsPermission() {
+  if (!chrome.permissions || typeof chrome.permissions.contains !== 'function') {
+    return true;
+  }
+  try {
+    return Boolean(await chrome.permissions?.contains({ permissions: ['tabs'] }));
+  } catch {
+    return false;
+  }
+}
+
 function isRestrictedUrl(url) {
   if (!url || typeof url !== 'string') return true;
   return (
@@ -247,6 +261,12 @@ async function triggerLookaheadReload(tabIds, currentIdx) {
 async function executeRotationStep() {
   const state = await getRevolverState();
   if (!state.isRotating || !state.activeWindowId || !Array.isArray(state.tabIds) || state.tabIds.length === 0) {
+    await stopRotation();
+    return;
+  }
+
+  if (!(await hasTabsPermission())) {
+    console.warn('[TabRevolver]', TABS_PERMISSION_ERROR);
     await stopRotation();
     return;
   }
@@ -359,6 +379,10 @@ if (chrome.alarms && chrome.alarms.onAlarm) {
 async function resumeRotationIfActive() {
   const state = await getRevolverState();
   if (state.isRotating && state.activeWindowId && Array.isArray(state.tabIds) && state.tabIds.length > 0) {
+    if (!(await hasTabsPermission())) {
+      await stopRotation();
+      return;
+    }
     startHeartbeat();
     scheduleNextStep(state.intervalSeconds);
   }
@@ -375,6 +399,10 @@ if (chrome.runtime && chrome.runtime.onStartup) {
 resumeRotationIfActive().catch(() => {});
 
 async function startRotation(options = {}) {
+  if (!(await hasTabsPermission())) {
+    throw new Error(TABS_PERMISSION_ERROR);
+  }
+
   if (rotationTimer) clearTimeout(rotationTimer);
 
   const currentWindow = options.windowId
@@ -474,6 +502,17 @@ if (chrome.tabs && chrome.tabs.onRemoved) {
   });
 }
 
+if (chrome.permissions?.onRemoved) {
+  chrome.permissions.onRemoved.addListener(async (removed) => {
+    if (Array.isArray(removed?.permissions) && removed.permissions.includes('tabs')) {
+      const state = await getRevolverState();
+      if (state.isRotating) {
+        await stopRotation();
+      }
+    }
+  });
+}
+
 // ============================================================================
 // 3. KEYBOARD SHORTCUTS & RUNTIME MESSAGING
 // ============================================================================
@@ -491,9 +530,30 @@ if (chrome.commands && chrome.commands.onCommand) {
       if (state.isRotating) {
         await stopRotation();
       } else {
-        const activeWindow = await chrome.windows.getLastFocused({ populate: true });
-        if (activeWindow && activeWindow.id) {
-          await startRotation({ windowId: activeWindow.id });
+        if (!(await hasTabsPermission())) {
+          console.warn('[TabRevolver]', TABS_PERMISSION_ERROR);
+          if (chrome.notifications?.create) {
+            try {
+              chrome.notifications.create({
+                type: 'basic',
+                iconUrl: 'icons/icon-128.png',
+                title: 'GoWa Studio — Izin Akses Tab Diperlukan',
+                message: TABS_PERMISSION_ERROR,
+              });
+            } catch {
+              // Ignore notification creation failures
+            }
+          }
+          return { success: false, error: TABS_PERMISSION_ERROR };
+        }
+        try {
+          const activeWindow = await chrome.windows.getLastFocused({ populate: true });
+          if (activeWindow && activeWindow.id) {
+            await startRotation({ windowId: activeWindow.id });
+          }
+        } catch (err) {
+          console.warn('[TabRevolver] Gagal memulai rotasi via shortcut:', err?.message || err);
+          return { success: false, error: err?.message || TABS_PERMISSION_ERROR };
         }
       }
     }

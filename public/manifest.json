@@ -6,13 +6,15 @@
   "description": "Asisten produktivitas ringan (Catatan Cepat, Jadwal, Tugas & Alarm, Tab Revolver) dan Gateway WAHA GOWS Lengkap dengan 1-Klik Desktop Pairing.",
   "permissions": [
     "storage",
-    "tabs",
     "sidePanel",
     "contextMenus",
     "alarms",
     "notifications",
-    "clipboardRead",
     "clipboardWrite"
+  ],
+  "optional_permissions": [
+    "tabs",
+    "clipboardRead"
   ],
   "commands": {
     "toggle_command_palette": {

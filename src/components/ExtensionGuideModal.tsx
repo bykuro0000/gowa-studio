@@ -55,25 +55,35 @@ export const ExtensionGuideModal: React.FC<ExtensionGuideModalProps> = ({
   "description": "Asisten produktivitas ringan (Catatan Cepat, Jadwal, Tugas & Alarm, Tab Revolver) dan Gateway WAHA GOWS Lengkap dengan 1-Klik Desktop Pairing.",
   "permissions": [
     "storage",
-    "tabs",
     "sidePanel",
     "contextMenus",
     "alarms",
     "notifications",
-    "clipboardRead",
     "clipboardWrite"
+  ],
+  "optional_permissions": [
+    "tabs",
+    "clipboardRead"
   ],
   "commands": {
     "toggle_command_palette": {
-      "suggested_key": { "default": "Alt+K", "mac": "Alt+K" },
+      "suggested_key": {
+        "default": "Alt+K",
+        "mac": "Alt+K"
+      },
       "description": "Buka Command Palette"
     },
     "toggle-rotation": {
-      "suggested_key": { "default": "Alt+Shift+R" },
+      "suggested_key": {
+        "default": "Alt+Shift+R"
+      },
       "description": "Toggle Fullscreen Tab Revolver Rotation"
     },
     "_execute_action": {
-      "suggested_key": { "default": "Alt+Shift+C", "mac": "Alt+Shift+C" },
+      "suggested_key": {
+        "default": "Alt+Shift+C",
+        "mac": "Alt+Shift+C"
+      },
       "description": "Buka GoWa Studio di Side Panel"
     }
   },
@@ -99,7 +109,7 @@ export const ExtensionGuideModal: React.FC<ExtensionGuideModalProps> = ({
     "service_worker": "background.js"
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self';"
+    "extension_pages": "script-src 'self'; object-src 'self'"
   },
   "icons": {
     "16": "icons/icon-16.png",

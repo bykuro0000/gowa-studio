@@ -30,10 +30,11 @@
 
 ### 3. Slim Chrome Extension (Manifest V3 — Privacy-First)
 - **Zero `content_scripts`**: Does not inject scripts into any website (`web.whatsapp.com` or otherwise).
-- **Minimal Permissions**: Only uses Chrome Side Panel, storage, context menu text selection (quick check/send WA number), alarms/tabs (Fullscreen Tab Revolver), notifications, and localhost/Google Sheets access.
+- **Minimal Permissions & On-Demand `optional_permissions`**: Required permissions are limited to Chrome Side Panel, `storage`, `contextMenus` (text selection quick check/send WA number), `alarms`, `notifications`, `clipboardWrite`, and localhost/Google Sheets host access. Sensitive permissions (`tabs` for Fullscreen Tab Revolver and `clipboardRead` for quick paste) are declared in `optional_permissions` and requested only on explicit user action.
+- **Zero External CDN Font Requests**: Both the Chrome extension and Desktop UI load cleanly offline with zero third-party font/CDN network requests at startup.
 
 ### 4. Local-First Productivity Workspace
-- **Catatan Cepat (Notes)**: Instant WebP clipboard screenshot pasting (`Ctrl+V`), drag-and-drop sorting, categories/tags, Markdown/JSON/TXT export, optional manual Google Drive backup, and optional local PIN lock.
+- **Catatan Cepat (Notes)**: Instant WebP clipboard screenshot pasting (`Ctrl+V`), drag-and-drop sorting, categories/tags, Markdown/JSON/TXT export, optional manual Google Drive backup, and optional local PIN lock stored strictly as salted, iterated SHA-256 hashes (never plaintext) with 5-attempt lockout.
 - **Schedule Dashboard**: Import/sync public Google Sheets CSV schedules, generate clean schedule text & PNG WhatsApp Story graphics, and customize teacher/subject/location dictionaries.
 - **Tasks & Custom Alarms**: Checklist reminders & audio bell alarms synchronized from active schedules.
 - **Raycast-style Command Palette (`Alt+K`) & Seamless Fullscreen Tab Revolver (`Alt+Shift+R`)**.

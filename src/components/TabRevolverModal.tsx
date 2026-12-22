@@ -11,7 +11,8 @@ import {
   ExternalLink,
   ArrowUp,
   ArrowDown,
-  Eye
+  Eye,
+  ShieldCheck
 } from 'lucide-react';
 
 declare const chrome: any;
@@ -47,6 +48,8 @@ export const TabRevolverModal: React.FC<TabRevolverModalProps> = ({
   const [isRotating, setIsRotating] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [currentWindowId, setCurrentWindowId] = useState<number | null>(null);
+  const [hasTabsPermission, setHasTabsPermission] = useState<boolean | null>(null);
+  const [isRequestingPermission, setIsRequestingPermission] = useState<boolean>(false);
   const isMountedRef = useRef(true);
 
   useEffect(() => {
@@ -68,11 +71,11 @@ export const TabRevolverModal: React.FC<TabRevolverModalProps> = ({
     return () => window.removeEventListener('keydown', handleEsc);
   }, [isOpen, onClose]);
 
-  // Check if running in real extension context
-  const isExtension = typeof window !== 'undefined' && 
-                      typeof chrome !== 'undefined' && 
-                      !!chrome.tabs && 
-                      !!chrome.windows;
+  // Check if running in real Chrome extension context
+  const isExtension =
+    typeof window !== 'undefined' &&
+    typeof chrome !== 'undefined' &&
+    Boolean(chrome.runtime?.id || (chrome.tabs && chrome.windows));
 
   const isRestrictedUrl = (url: string) => {
     if (!url) return false;
@@ -83,16 +86,41 @@ export const TabRevolverModal: React.FC<TabRevolverModalProps> = ({
            url.startsWith('devtools://');
   };
 
-  // Fetch tabs in current window
-  const loadTabsAndState = useCallback(async (preserveOrder = false) => {
+  // Fetch tabs in current window (checking optional 'tabs' permission first)
+  const loadTabsAndState = useCallback(async (preserveOrder = false): Promise<{ windowId: number | null; tabs: TabItem[] } | null> => {
     if (isExtension) {
+      if (chrome.permissions?.contains) {
+        try {
+          const granted = Boolean(await chrome.permissions.contains({ permissions: ['tabs'] }));
+          if (!isMountedRef.current) return null;
+          setHasTabsPermission(granted);
+          if (!granted) {
+            setTabs([]);
+            setSelectedTabIds([]);
+            setIsRotating(false);
+            return null;
+          }
+        } catch {
+          if (!isMountedRef.current) return null;
+          setHasTabsPermission(false);
+          setTabs([]);
+          setSelectedTabIds([]);
+          setIsRotating(false);
+          return null;
+        }
+      } else {
+        setHasTabsPermission(true);
+      }
+
       try {
         const currentWin = await chrome.windows.getCurrent({ populate: true });
-        if (currentWin && currentWin.id) {
-          setCurrentWindowId(currentWin.id);
+        if (!isMountedRef.current) return null;
+        const winId: number | null = currentWin && currentWin.id ? currentWin.id : null;
+        if (winId !== null) {
+          setCurrentWindowId(winId);
         }
 
-        const rawTabs = currentWin.tabs || [];
+        const rawTabs = currentWin?.tabs || [];
         const formatted: TabItem[] = rawTabs.map((t: any) => ({
           id: t.id || 0,
           title: t.title || 'Tab Tanpa Judul',
@@ -123,7 +151,7 @@ export const TabRevolverModal: React.FC<TabRevolverModalProps> = ({
           }
           if (response && response.success && response.state) {
             const st = response.state;
-            const rotating = !!(st.isRotating && (!st.activeWindowId || st.activeWindowId === currentWin.id));
+            const rotating = !!(st.isRotating && (!st.activeWindowId || st.activeWindowId === winId));
             setIsRotating(rotating);
 
             if (st.intervalSeconds) setIntervalSeconds(st.intervalSeconds);
@@ -140,14 +168,19 @@ export const TabRevolverModal: React.FC<TabRevolverModalProps> = ({
             setSelectedTabIds(formatted.filter(t => !t.isRestricted).map(t => t.id));
           }
         });
+
+        return { windowId: winId, tabs: formatted };
       } catch (err) {
         console.warn('Gagal membaca tabs dari window:', err);
+        return null;
       }
     } else if (!preserveOrder) {
+      setHasTabsPermission(false);
       setTabs([]);
       setSelectedTabIds([]);
       setIsRotating(false);
     }
+    return null;
   }, [isExtension]);
 
   useEffect(() => {
@@ -157,6 +190,39 @@ export const TabRevolverModal: React.FC<TabRevolverModalProps> = ({
     const interval = setInterval(() => loadTabsAndState(true), 3000);
     return () => clearInterval(interval);
   }, [isOpen, isExtension, loadTabsAndState]);
+
+  const handleRequestTabsPermission = async () => {
+    if (!isExtension) return;
+    if (!chrome.permissions?.request) {
+      setHasTabsPermission(true);
+      await loadTabsAndState(false);
+      return;
+    }
+
+    setIsRequestingPermission(true);
+    try {
+      const granted = Boolean(await chrome.permissions.request({ permissions: ['tabs'] }));
+      if (!isMountedRef.current) return;
+      setHasTabsPermission(granted);
+      if (granted) {
+        onShowToast?.('Akses tab diizinkan! Memuat daftar tab aktif...', 'success');
+        await loadTabsAndState(false);
+      } else {
+        onShowToast?.(
+          'Izin akses tab belum diberikan. Tab Revolver memerlukan izin opsional "tabs" untuk membaca & merotasi tab.',
+          'info'
+        );
+      }
+    } catch (err: any) {
+      if (isMountedRef.current) {
+        onShowToast?.(`Gagal meminta izin akses tab: ${err?.message || 'Unknown error'}`, 'error');
+      }
+    } finally {
+      if (isMountedRef.current) {
+        setIsRequestingPermission(false);
+      }
+    }
+  };
 
   // Handle Tab Toggle
   const handleToggleTab = (tabId: number) => {
@@ -205,9 +271,64 @@ export const TabRevolverModal: React.FC<TabRevolverModalProps> = ({
 
   // Start Fullscreen Rotation preserving user's visual tab sequence
   const handleStartRotation = async () => {
-    const orderedSelectedIds = tabs
+    if (!isExtension) {
+      onShowToast?.('Tab Revolver membutuhkan Ekstensi Chrome GoWa Studio agar dapat mengontrol tab browser.', 'error');
+      return;
+    }
+
+    let effectiveWindowId = currentWindowId;
+    let orderedSelectedIds = tabs
       .filter(t => !t.isRestricted && selectedTabIds.includes(t.id))
       .map(t => t.id);
+
+    if (chrome.permissions?.request) {
+      let alreadyGranted = false;
+      if (hasTabsPermission === true) {
+        try {
+          alreadyGranted = chrome.permissions.contains
+            ? Boolean(await chrome.permissions.contains({ permissions: ['tabs'] }))
+            : true;
+        } catch {
+          alreadyGranted = false;
+        }
+      }
+
+      if (!alreadyGranted) {
+        setIsRequestingPermission(true);
+        let granted = false;
+        try {
+          granted = Boolean(await chrome.permissions.request({ permissions: ['tabs'] }));
+        } catch (err: any) {
+          if (isMountedRef.current) {
+            setIsRequestingPermission(false);
+            onShowToast?.(`Gagal meminta izin akses tab: ${err?.message || 'Unknown error'}`, 'error');
+          }
+          return;
+        }
+        if (!isMountedRef.current) return;
+        setIsRequestingPermission(false);
+        setHasTabsPermission(granted);
+
+        if (!granted) {
+          onShowToast?.(
+            'Izin akses tab diperlukan untuk menjalankan Tab Revolver. Klik "Izinkan Akses Tab untuk Tab Revolver" untuk mengaktifkan.',
+            'error'
+          );
+          return;
+        }
+
+        const loaded = await loadTabsAndState(false);
+        if (!isMountedRef.current) return;
+        if (loaded) {
+          effectiveWindowId = loaded.windowId;
+          if (orderedSelectedIds.length === 0) {
+            orderedSelectedIds = loaded.tabs
+              .filter(t => !t.isRestricted)
+              .map(t => t.id);
+          }
+        }
+      }
+    }
 
     if (orderedSelectedIds.length === 0) {
       onShowToast?.('Pilih minimal 1 tab untuk dirotasi!', 'error');
@@ -215,38 +336,36 @@ export const TabRevolverModal: React.FC<TabRevolverModalProps> = ({
     }
 
     setIsLoading(true);
-    if (isExtension) {
-      try {
-        const config = {
-          windowId: currentWindowId,
-          tabIds: orderedSelectedIds,
-          intervalSeconds: Math.max(3, intervalSeconds),
-          autoReload,
-          warmUpBeforeStart,
-          forceLockFullscreen
-        };
+    try {
+      const config = {
+        windowId: effectiveWindowId,
+        tabIds: orderedSelectedIds,
+        intervalSeconds: Math.max(3, intervalSeconds),
+        autoReload,
+        warmUpBeforeStart,
+        forceLockFullscreen
+      };
 
-        chrome.runtime.sendMessage({ action: 'START_ROTATION', config }, (response: any) => {
-          setIsLoading(false);
-          if (chrome.runtime.lastError) {
-            onShowToast?.(`Gagal memulai: ${chrome.runtime.lastError.message}`, 'error');
-            return;
-          }
-          if (response && response.success) {
-            setIsRotating(true);
-            onShowToast?.(`Rotasi fullscreen aktif untuk ${orderedSelectedIds.length} tab!`, 'success');
-            onClose();
-          } else {
-            onShowToast?.(`Gagal: ${response?.error || 'Unknown error'}`, 'error');
-          }
-        });
-      } catch (e: any) {
+      chrome.runtime.sendMessage({ action: 'START_ROTATION', config }, (response: any) => {
+        if (!isMountedRef.current) return;
+        setIsLoading(false);
+        if (chrome.runtime.lastError) {
+          onShowToast?.(`Gagal memulai: ${chrome.runtime.lastError.message}`, 'error');
+          return;
+        }
+        if (response && response.success) {
+          setIsRotating(true);
+          onShowToast?.(`Rotasi fullscreen aktif untuk ${orderedSelectedIds.length} tab!`, 'success');
+          onClose();
+        } else {
+          onShowToast?.(`Gagal: ${response?.error || 'Unknown error'}`, 'error');
+        }
+      });
+    } catch (e: any) {
+      if (isMountedRef.current) {
         setIsLoading(false);
         onShowToast?.(`Error: ${e.message}`, 'error');
       }
-    } else {
-      setIsLoading(false);
-      onShowToast?.('Tab Revolver membutuhkan Ekstensi Chrome GoWa Studio agar dapat mengontrol tab browser.', 'error');
     }
   };
 
@@ -393,6 +512,37 @@ export const TabRevolverModal: React.FC<TabRevolverModalProps> = ({
                   <p className="text-[11px] text-zinc-400 leading-relaxed">
                     Kontrol rotasi tab &amp; kunci layar penuh menggunakan Chrome Tabs/Windows API. Buka GoWa Studio lewat Side Panel Ekstensi Chrome untuk menampilkan tab aktif di jendela ini.
                   </p>
+                </div>
+              ) : hasTabsPermission === false ? (
+                <div className="p-4 text-center space-y-2.5 bg-amber-950/20">
+                  <div className="w-9 h-9 mx-auto rounded-lg bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400">
+                    <ShieldCheck className="w-5 h-5" />
+                  </div>
+                  <div className="space-y-1">
+                    <div className="text-xs font-semibold text-amber-300">
+                      Izin Akses Tab Opsional Diperlukan
+                    </div>
+                    <p className="text-[11px] text-zinc-300 leading-relaxed max-w-sm mx-auto">
+                      Demi privasi minimal, GoWa Studio tidak membaca daftar tab secara otomatis. Berikan izin opsional <code className="px-1 py-0.5 rounded bg-black/40 border border-white/10 text-amber-300 font-mono text-[10px]">tabs</code> agar Tab Revolver dapat menampilkan dan merotasi tab di jendela ini.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleRequestTabsPermission}
+                    disabled={isRequestingPermission}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-60 text-white font-semibold text-xs shadow-sm transition-colors cursor-pointer"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                    <span>
+                      {isRequestingPermission
+                        ? 'Meminta Izin Akses Tab...'
+                        : 'Izinkan Akses Tab untuk Tab Revolver'}
+                    </span>
+                  </button>
+                </div>
+              ) : hasTabsPermission === null ? (
+                <div className="p-4 text-center text-xs text-zinc-400">
+                  Memeriksa izin akses tab...
                 </div>
               ) : tabs.length === 0 ? (
                 <div className="p-4 text-center text-xs text-zinc-500">
@@ -642,11 +792,17 @@ export const TabRevolverModal: React.FC<TabRevolverModalProps> = ({
             <button
               type="button"
               onClick={handleStartRotation}
-              disabled={!isExtension || isLoading || selectedTabIds.length === 0}
+              disabled={!isExtension || isLoading || isRequestingPermission || (hasTabsPermission !== false && selectedTabIds.length === 0)}
               className="px-4 py-2 rounded-lg bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-xs flex items-center gap-2 shadow-lg shadow-emerald-950/50 transition-all cursor-pointer"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
-              <span>{isLoading ? 'Menyiapkan...' : 'Start Fullscreen Rotate'}</span>
+              <span>
+                {isRequestingPermission
+                  ? 'Meminta Izin...'
+                  : isLoading
+                    ? 'Menyiapkan...'
+                    : 'Start Fullscreen Rotate'}
+              </span>
             </button>
           )}
         </div>

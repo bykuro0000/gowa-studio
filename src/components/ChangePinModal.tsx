@@ -41,7 +41,15 @@ export const ChangePinModal: React.FC<ChangePinModalProps> = ({
   const [showResetConfirm, setShowResetConfirm] = useState(false);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      setOldPin('');
+      setNewPin('');
+      setConfirmPin('');
+      setErrorMsg('');
+      setShowResetConfirm(false);
+      setShowPins(false);
+      return;
+    }
     const handleEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -100,7 +108,7 @@ export const ChangePinModal: React.FC<ChangePinModalProps> = ({
   };
 
   const handleResetToDefault = () => {
-    resetPinToDefault();
+    resetPinToDefault(oldPin.length === 6 && verifyPin(oldPin) ? oldPin : undefined);
     onShowToast(`PIN berhasil direset ke default (${DEFAULT_PIN}).`, 'info');
     setShowResetConfirm(false);
     onClose();
