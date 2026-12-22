@@ -10,16 +10,14 @@ Repositori lokal di `gowa-studio` sudah memiliki branch `main` bersih dan tag ri
 
 ```bash
 # 1. Buat repository publik baru bernama `gowa-studio` di GitHub (kosong, tanpa README/LICENSE)
-# 2. Ganti <your-username> dengan username GitHub Anda, lalu tambahkan remote & push:
+# 2. Pastikan remote origin mengarah ke repository GitHub Anda, lalu push:
 cd gowa-studio
-git remote add origin https://github.com/<your-username>/gowa-studio.git
+git remote add origin https://github.com/bykuro0000/gowa-studio.git
 git push -u origin main
 git push origin v1.0.0
 ```
 
-> **Tip:** Setelah repository aktif, ganti placeholder berikut:
-> - `<your-username>` di `README.md`
-> - `OWNER/REPO` di `.github/ISSUE_TEMPLATE/config.yml`
+> **Tip:** Setelah repository aktif di `https://github.com/bykuro0000/gowa-studio`:
 > - Aktifkan **Settings -> Security -> Private vulnerability reporting** dan **Dependabot alerts**.
 > - Aktifkan **Settings -> Branches -> Branch protection rule** untuk `main` (wajibkan CI `node-and-tests` dan `rust-check` lulus).
 
@@ -73,7 +71,7 @@ Upload file `gowa-studio-chrome-extension.zip` di [Chrome Web Store Developer Da
 
 ### Remote Code & Data Usage
 - **Does this item use remote code?** Select **No** (all JS/CSS is packaged locally inside the ZIP; zero external CDN fonts/scripts).
-- **Privacy Policy URL:** Point to `https://github.com/<your-username>/gowa-studio/blob/main/PRIVACY.md`.
+- **Privacy Policy URL:** Point to `https://github.com/bykuro0000/gowa-studio/blob/main/PRIVACY.md`.
 - **Data collection checkboxes:** Declare **No data collected/sold** (all data remains local on the user's device unless the user manually initiates Google Sheets CSV fetch or optional Google Drive backup).
 
 ---

@@ -76,7 +76,7 @@
 
 #### 2. Install & Build
 ```bash
-git clone https://github.com/<your-username>/gowa-studio.git
+git clone https://github.com/bykuro0000/gowa-studio.git
 cd gowa-studio
 cp .env.example .env
 

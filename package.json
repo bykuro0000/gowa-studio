@@ -17,6 +17,14 @@
     "open-source"
   ],
   "description": "GoWa Studio — Zero-Docker WAHA GOWS Native Desktop App, 24/7 Automation Daemon, Productivity Workspace & Chrome Extension",
+  "homepage": "https://github.com/bykuro0000/gowa-studio#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bykuro0000/gowa-studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/bykuro0000/gowa-studio/issues"
+  },
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",
