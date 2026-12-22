@@ -95,14 +95,20 @@ npm start
 #### 4. Bundle Native WAHA + GOWS Engine & Build Tauri Desktop App
 ```bash
 # Preview bundle plan & check prerequisites (pinned WAHA 2026.6.1, GOWS v1.0.50, FFmpeg LGPL)
-node scripts/bundle-waha-engine.mjs --dry-run
+node scripts/bundle-waha-engine.mjs --platform linux --arch x64 --dry-run
+node scripts/bundle-waha-engine.mjs --platform win32 --arch x64 --node-only --dry-run
 
-# Build native WAHA + GOWS + Portable Node + FFmpeg (LGPL)
+# Linux full native bundle (prebuilt GOWS v1.0.50 + WAHA 2026.6.1 + portable Node + LGPL FFmpeg)
 npm run bundle:waha
+
+# Windows portable Node bundle (pair with Docker Compose or external/WSL2 WAHA GOWS)
+node scripts/bundle-waha-engine.mjs --platform win32 --arch x64 --node-only
 
 # Compile Tauri installer (.exe on Windows, .AppImage & .deb on Linux)
 npm run desktop:build
 ```
+
+> **Runtime Note:** On Ubuntu/Debian, the `.deb` installer requires `libvips42` (auto-declared for new builds; for manual installs run `sudo apt-get install -y libvips42`). On Windows, upstream `devlikeapro/gows-plus` publishes Linux prebuilt binaries only, so the Windows `.exe` ships with portable `node.exe` and connects cleanly to WAHA via Docker Compose or an external WAHA GOWS instance.
 
 #### 5. Pair the Slim Chrome Extension
 1. Inside `GoWa Studio`, open **WAHA Gateway -> Desktop & GOWS Hub** and click **Extract Extension** (or download `gowa-studio-chrome-extension.zip` from Releases and unzip).
@@ -136,6 +142,15 @@ All cloud integrations (Firebase & Google OAuth) are **100% optional** — GoWa 
 - `VITE_GOOGLE_CLIENT_ID` & `VITE_FIREBASE_*`: Optional Google Drive backup / Firebase Web auth.
 
 ---
+
+## Documentation & Community
+
+- [`CHANGELOG.md`](./CHANGELOG.md) — Release history & changes for `v1.0.0`
+- [`PRIVACY.md`](./PRIVACY.md) — Local-first Privacy Policy & Chrome Web Store permission justifications
+- [`SECURITY.md`](./SECURITY.md) — Vulnerability reporting & local security boundaries
+- [`CONTRIBUTING.md`](./CONTRIBUTING.md) — Development workflow & PR checklist
+- [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) — Community standards (Contributor Covenant v2.1)
+- [`docs/PUBLISH_GUIDE.md`](./docs/PUBLISH_GUIDE.md) — Step-by-step GitHub, Releases & Chrome Web Store publishing guide
 
 ## License & Disclaimer
 

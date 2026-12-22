@@ -2,6 +2,20 @@
   "name": "gowa-studio",
   "version": "1.0.0",
   "license": "Apache-2.0",
+  "author": "GoWa Studio Contributors",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "keywords": [
+    "whatsapp",
+    "waha",
+    "gows",
+    "tauri",
+    "chrome-extension",
+    "desktop-app",
+    "automation",
+    "open-source"
+  ],
   "description": "GoWa Studio — Zero-Docker WAHA GOWS Native Desktop App, 24/7 Automation Daemon, Productivity Workspace & Chrome Extension",
   "type": "module",
   "scripts": {
