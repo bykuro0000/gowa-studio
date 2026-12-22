@@ -86,7 +86,7 @@ jobs:
         run: npm run desktop:build
 
       - name: Upload Release Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gowa-studio-desktop-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
