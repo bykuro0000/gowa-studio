@@ -29,16 +29,16 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
 
       - name: Setup Go 1.23 (for GOWS engine)
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: '1.23'
 
@@ -82,11 +82,19 @@ jobs:
         if: ${{ matrix.platform == 'win32' && (github.event_name == 'push' || inputs.bundle_waha == true) }}
         run: node scripts/bundle-waha-engine.mjs --platform win32 --arch ${{ matrix.arch }} --node-only --out src-tauri/resources/waha-bundle
 
-      - name: Build Tauri Desktop Installers (Windows NSIS .exe / Linux .AppImage & .deb)
-        run: npm run desktop:build
+      - name: Build Tauri Desktop Installers (Linux .AppImage & .deb)
+        if: matrix.platform == 'linux'
+        env:
+          NO_STRIP: 'true'
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: npm run desktop:build -- --bundles deb,appimage
+
+      - name: Build Tauri Desktop Installer (Windows NSIS .exe)
+        if: matrix.platform == 'win32'
+        run: npm run desktop:build -- --bundles nsis
 
       - name: Upload Release Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gowa-studio-desktop-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
@@ -104,7 +112,7 @@ jobs:
 
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-artifacts
 

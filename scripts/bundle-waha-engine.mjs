@@ -14,6 +14,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { execFileSync, spawnSync } from 'child_process';
+import { fileURLToPath } from 'url';
 
 function parseArgs(argv) {
   const opts = {
@@ -105,11 +106,85 @@ function ensureDir(dir) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
-function copyDirFiltered(src, dest) {
+export function removeBrokenSymlinks(dir) {
+  if (!fs.existsSync(dir)) return;
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      if (!fs.existsSync(fullPath)) {
+        fs.unlinkSync(fullPath);
+      }
+    } else if (entry.isDirectory()) {
+      removeBrokenSymlinks(fullPath);
+    }
+  }
+}
+
+export function copyDirFiltered(src, dest) {
   fs.cpSync(src, dest, {
     recursive: true,
-    filter: (source) => !source.endsWith('.git'),
+    filter: (source) => {
+      const base = path.basename(source);
+      if (base === '.git' || base === '.bin') {
+        return false;
+      }
+      try {
+        const stat = fs.lstatSync(source);
+        if (stat.isSymbolicLink() && !fs.existsSync(source)) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+      return true;
+    },
   });
+  removeBrokenSymlinks(dest);
+}
+
+const psQuote = (p) => String(p).replace(/'/g, "''");
+
+export function extractZip(archivePath, destDir, cwd) {
+  ensureDir(destDir);
+  if (process.platform === 'win32') {
+    // Primary: Windows built-in bsdtar at explicit System32 path (avoids Git Bash GNU tar on PATH)
+    const systemTar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    if (fs.existsSync(systemTar)) {
+      const res = runAllowFailure(systemTar, ['-xf', archivePath, '-C', destDir], cwd);
+      if (res.status === 0 && fs.readdirSync(destDir).length > 0) {
+        return;
+      }
+    }
+
+    const expandCmd = `Expand-Archive -LiteralPath '${psQuote(archivePath)}' -DestinationPath '${psQuote(destDir)}' -Force`;
+
+    // Fallback 1: PowerShell 7 (pwsh)
+    const pwshRes = runAllowFailure('pwsh', ['-NoProfile', '-Command', expandCmd], cwd);
+    if (pwshRes.status === 0 && fs.readdirSync(destDir).length > 0) {
+      return;
+    }
+
+    // Fallback 2: Windows PowerShell 5.1 with PSModulePath stripped so it never loads PowerShell 7's Archive module
+    const cleanEnv = { ...process.env };
+    for (const key of Object.keys(cleanEnv)) {
+      if (/^psmodulepath$/i.test(key)) {
+        delete cleanEnv[key];
+      }
+    }
+    console.log(`[bundle-waha] > powershell -NoProfile -Command ${expandCmd}`);
+    execFileSync('powershell', ['-NoProfile', '-Command', expandCmd], {
+      cwd,
+      stdio: 'inherit',
+      env: cleanEnv,
+    });
+    return;
+  }
+
+  const unzipRes = runAllowFailure('unzip', ['-q', archivePath, '-d', destDir], cwd);
+  if (unzipRes.status !== 0) {
+    run('tar', ['-xf', archivePath, '-C', destDir], cwd);
+  }
 }
 
 async function downloadFile(url, destPath) {
@@ -369,6 +444,8 @@ async function main() {
       run('npm', ['prune', '--omit=dev', '--legacy-peer-deps'], wahaSrc);
 
       const wahaDest = path.join(opts.outDir, 'waha');
+      fs.rmSync(wahaDest, { recursive: true, force: true });
+      ensureDir(wahaDest);
       copyDirFiltered(path.join(wahaSrc, 'dist'), path.join(wahaDest, 'dist'));
       copyDirFiltered(path.join(wahaSrc, 'node_modules'), path.join(wahaDest, 'node_modules'));
       fs.copyFileSync(path.join(wahaSrc, 'package.json'), path.join(wahaDest, 'package.json'));
@@ -380,19 +457,7 @@ async function main() {
     const nodeExtractDir = path.join(workDir, 'node-extract');
     ensureDir(nodeExtractDir);
     if (target.isWin) {
-      if (process.platform === 'win32') {
-        run(
-          'powershell',
-          [
-            '-NoProfile',
-            '-Command',
-            `Expand-Archive -Path '${nodeArchivePath}' -DestinationPath '${nodeExtractDir}' -Force`,
-          ],
-          workDir
-        );
-      } else {
-        run('unzip', ['-q', nodeArchivePath, '-d', nodeExtractDir], workDir);
-      }
+      extractZip(nodeArchivePath, nodeExtractDir, workDir);
     } else {
       run('tar', ['-xf', nodeArchivePath, '-C', nodeExtractDir], workDir);
     }
@@ -418,19 +483,7 @@ async function main() {
       const ffmpegExtract = path.join(workDir, 'ffmpeg-extract');
       ensureDir(ffmpegExtract);
       if (target.isWin) {
-        if (process.platform === 'win32') {
-          run(
-            'powershell',
-            [
-              '-NoProfile',
-              '-Command',
-              `Expand-Archive -Path '${ffmpegArchive}' -DestinationPath '${ffmpegExtract}' -Force`,
-            ],
-            workDir
-          );
-        } else {
-          run('unzip', ['-q', ffmpegArchive, '-d', ffmpegExtract], workDir);
-        }
+        extractZip(ffmpegArchive, ffmpegExtract, workDir);
       } else {
         run('tar', ['-xf', ffmpegArchive, '-C', ffmpegExtract], workDir);
       }
@@ -474,7 +527,17 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('[bundle-waha] ERROR:', err);
-  process.exit(1);
-});
+const __filename = fileURLToPath(import.meta.url);
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  const a = path.resolve(process.argv[1]);
+  const b = path.resolve(__filename);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+})();
+
+if (isDirectRun) {
+  main().catch((err) => {
+    console.error('[bundle-waha] ERROR:', err);
+    process.exit(1);
+  });
+}

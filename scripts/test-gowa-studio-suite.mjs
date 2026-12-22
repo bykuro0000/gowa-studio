@@ -616,6 +616,11 @@ async function main() {
       assert.ok(bundlerRaw.includes("-lgpl."));
       assert.equal(/-gpl\.(zip|tar\.xz)/.test(bundlerRaw), false, 'Bundler must not reference GPL FFmpeg builds');
       assert.ok(bundlerRaw.includes("wahaRef: '2026.6.1'"));
+      assert.ok(/export\s+function\s+extractZip\b/.test(bundlerRaw), 'Bundler must export extractZip');
+      assert.ok(/export\s+function\s+removeBrokenSymlinks\b/.test(bundlerRaw), 'Bundler must export removeBrokenSymlinks');
+      assert.ok(bundlerRaw.includes("'.bin'"), 'Bundler must skip .bin directories');
+      assert.ok(/psmodulepath/i.test(bundlerRaw), 'Bundler must strip PSModulePath for Windows PowerShell 5.1');
+      assert.equal(/run\(\s*['"]powershell['"]/.test(bundlerRaw), false, 'Bundler must not use unguarded run("powershell")');
 
       const linuxScriptPath = path.join(ROOT_DIR, 'scripts/install-linux-headless.sh');
       const bashSyntax = spawnSync('bash', ['-n', linuxScriptPath], { encoding: 'utf-8' });
@@ -652,6 +657,44 @@ async function main() {
       const licenseText = fs.readFileSync(path.join(ROOT_DIR, 'LICENSE'), 'utf-8');
       assert.ok(licenseText.includes('Apache License'));
       assert.ok(licenseText.includes('Version 2.0, January 2004'));
+    });
+
+    await checkAsync('bundle-waha-engine copyDirFiltered omits .git, .bin, and dangling symlinks', async () => {
+      const { copyDirFiltered, removeBrokenSymlinks } = await import('../scripts/bundle-waha-engine.mjs');
+      assert.equal(typeof copyDirFiltered, 'function');
+      assert.equal(typeof removeBrokenSymlinks, 'function');
+
+      const testBase = path.join(tempRoot, 'bundler-copy-test');
+      const src = path.join(testBase, 'src');
+      const dest = path.join(testBase, 'dest');
+
+      fs.mkdirSync(path.join(src, 'dist'), { recursive: true });
+      fs.mkdirSync(path.join(src, '.git'), { recursive: true });
+      fs.mkdirSync(path.join(src, 'node_modules', 'node-gyp', 'node_modules', '.bin'), { recursive: true });
+      fs.mkdirSync(path.join(src, 'node_modules', 'ok-pkg'), { recursive: true });
+
+      fs.writeFileSync(path.join(src, 'dist', 'main.js'), 'console.log("ok");\n');
+      fs.writeFileSync(path.join(src, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+      fs.writeFileSync(path.join(src, 'node_modules', 'ok-pkg', 'index.js'), 'module.exports = true;\n');
+      fs.symlinkSync('../rimraf/bin.js', path.join(src, 'node_modules', 'node-gyp', 'node_modules', '.bin', 'rimraf'));
+      fs.symlinkSync('./does-not-exist', path.join(src, 'node_modules', 'broken-link'));
+
+      copyDirFiltered(src, dest);
+
+      assert.ok(fs.existsSync(path.join(dest, 'dist', 'main.js')), 'dist/main.js should be copied');
+      assert.ok(fs.existsSync(path.join(dest, 'node_modules', 'ok-pkg', 'index.js')), 'ok-pkg/index.js should be copied');
+
+      for (const rel of [
+        '.git',
+        path.join('node_modules', 'node-gyp', 'node_modules', '.bin'),
+        path.join('node_modules', 'broken-link'),
+      ]) {
+        assert.throws(
+          () => fs.lstatSync(path.join(dest, rel)),
+          (err) => err && err.code === 'ENOENT',
+          `${rel} must not exist in copied destination`
+        );
+      }
     });
 
     // =========================================================================
