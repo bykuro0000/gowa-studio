@@ -25,9 +25,22 @@ app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
 const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3030;
-const IS_PROD = process.env.NODE_ENV === 'production';
+const IS_PROD =
+  process.env.NODE_ENV === 'production' || process.env.GOWA_STUDIO_DESKTOP === '1';
 const IS_CLOUD_RUN = Boolean(process.env.K_SERVICE);
-const WAHA_WEBHOOK_SECRET = (process.env.WAHA_WEBHOOK_SECRET || '').trim();
+
+function getEffectiveWahaWebhookSecret(): string {
+  const envSecret = (process.env.WAHA_WEBHOOK_SECRET || '').trim();
+  if (envSecret) return envSecret;
+  if (process.env.GOWA_STUDIO_DESKTOP === '1') {
+    try {
+      return (loadDesktopEngineConfig().webhookSecret || '').trim();
+    } catch {
+      return '';
+    }
+  }
+  return '';
+}
 
 // ==========================================
 // 0. OBSERVABILITY, METRICS & RATE LIMITING
@@ -600,7 +613,7 @@ app.get('/api/health', (_req, res) => {
       scryptAuth: true,
       rateLimiting: true,
       ssrfProxyGuard: true,
-      webhookHmacEnabled: Boolean(WAHA_WEBHOOK_SECRET),
+      webhookHmacEnabled: Boolean(getEffectiveWahaWebhookSecret()),
     },
     capabilities: [
       'notes-persistence-sync',
@@ -1189,9 +1202,11 @@ async function validateProxyTargetUrl(
   }
 
   if (hostname.endsWith('.internal') && !explicitlyAllowed) {
-    const isLocalDocker3000 =
-      hostname === 'host.docker.internal' && allowLocalWaha3000 && port === 3000;
-    if (!isLocalDocker3000) {
+    const isLocalDockerWaha =
+      hostname === 'host.docker.internal' &&
+      allowLocalWaha3000 &&
+      (port === 3000 || port === getCachedConfiguredWahaPort());
+    if (!isLocalDockerWaha) {
       return { ok: false, status: 403, error: 'Akses ke host internal diblokir (SSRF Guard).' };
     }
   }
@@ -1207,7 +1222,11 @@ async function validateProxyTargetUrl(
     return { ok: true };
   }
 
-  if (hostname === 'host.docker.internal' && allowLocalWaha3000 && port === 3000) {
+  if (
+    hostname === 'host.docker.internal' &&
+    allowLocalWaha3000 &&
+    (port === 3000 || port === getCachedConfiguredWahaPort())
+  ) {
     return { ok: true };
   }
 
@@ -1330,12 +1349,20 @@ app.post('/api/waha-proxy', proxyRateLimiter, async (req, res) => {
       }
     }
 
-    const forwardBody =
-      body !== undefined && !['GET', 'HEAD'].includes(upperMethod)
-        ? typeof body === 'string'
-          ? body
-          : JSON.stringify(body)
-        : undefined;
+    const hasForwardBody = body !== undefined && !['GET', 'HEAD'].includes(upperMethod);
+    const forwardBody = hasForwardBody
+      ? typeof body === 'string'
+        ? body
+        : JSON.stringify(body)
+      : undefined;
+
+    if (
+      hasForwardBody &&
+      typeof body !== 'string' &&
+      !Object.keys(forwardHeaders).some((k) => k.toLowerCase() === 'content-type')
+    ) {
+      forwardHeaders['Content-Type'] = 'application/json';
+    }
 
     const canRetry = IDEMPOTENT_RETRY_METHODS.has(upperMethod);
     let upstream: globalThis.Response | null = null;
@@ -1352,6 +1379,7 @@ app.post('/api/waha-proxy', proxyRateLimiter, async (req, res) => {
         });
         if (canRetry && attempt === 0 && TRANSIENT_HTTP_STATUSES.has(upstream.status)) {
           serverMetrics.wahaProxyRetries += 1;
+          await upstream.body?.cancel().catch(() => {});
           await new Promise((r) => setTimeout(r, 400));
           continue;
         }
@@ -1377,6 +1405,7 @@ app.post('/api/waha-proxy', proxyRateLimiter, async (req, res) => {
     }
 
     if (upstream.status >= 300 && upstream.status < 400) {
+      await upstream.body?.cancel().catch(() => {});
       return res.status(502).json({
         error: 'Server target mengembalikan redirect yang tidak diizinkan oleh kebijakan keamanan proxy.',
       });
@@ -1389,8 +1418,10 @@ app.post('/api/waha-proxy', proxyRateLimiter, async (req, res) => {
 
     const contentType = upstream.headers.get('content-type') || 'application/json';
     if (contentType.toLowerCase().includes('text/html')) {
+      await upstream.body?.cancel().catch(() => {});
       return res.status(502).json({
         error: 'Server target WAHA mengembalikan HTML alih-alih JSON/media API yang valid.',
+        errorKind: 'html_response',
       });
     }
 
@@ -1432,7 +1463,8 @@ app.post('/api/waha-proxy', proxyRateLimiter, async (req, res) => {
 });
 
 function verifyWebhookHmac(req: express.Request): boolean {
-  if (!WAHA_WEBHOOK_SECRET) return true;
+  const webhookSecret = getEffectiveWahaWebhookSecret();
+  if (!webhookSecret) return true;
   const headerSig = String(
     req.headers['x-webhook-hmac'] || req.headers['x-hub-signature-256'] || ''
   ).trim();
@@ -1445,7 +1477,7 @@ function verifyWebhookHmac(req: express.Request): boolean {
 
   const algorithmHeader = String(req.headers['x-webhook-hmac-algorithm'] || 'sha512').toLowerCase();
   const algo = algorithmHeader.includes('256') ? 'sha256' : 'sha512';
-  const expectedHex = crypto.createHmac(algo, WAHA_WEBHOOK_SECRET).update(rawBuf).digest('hex');
+  const expectedHex = crypto.createHmac(algo, webhookSecret).update(rawBuf).digest('hex');
   const providedHex = headerSig.replace(/^sha(?:256|512)=/i, '').toLowerCase();
 
   try {
@@ -1548,6 +1580,17 @@ app.delete('/api/waha/webhook/events', (_req, res) => {
 app.get('/api/extension/download', (_req, res) => {
   const candidatePaths = [
     process.env.GOWA_STUDIO_EXTENSION_ZIP || '',
+    process.env.TAURI_RESOURCE_DIR
+      ? path.join(
+          process.env.TAURI_RESOURCE_DIR,
+          'resources',
+          'extension',
+          'gowa-studio-chrome-extension.zip'
+        )
+      : '',
+    process.env.TAURI_RESOURCE_DIR
+      ? path.join(process.env.TAURI_RESOURCE_DIR, 'extension', 'gowa-studio-chrome-extension.zip')
+      : '',
     path.join(process.cwd(), 'src-tauri/resources/extension/gowa-studio-chrome-extension.zip'),
     path.join(process.cwd(), 'dist/gowa-studio-extension.zip'),
     path.join(process.cwd(), 'public/gowa-studio-extension.zip'),
@@ -1614,6 +1657,7 @@ async function start() {
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     const assetsPath = path.join(distPath, 'assets');
+    const indexHtmlPath = path.join(distPath, 'index.html');
 
     if (fs.existsSync(assetsPath)) {
       app.use(
@@ -1625,27 +1669,34 @@ async function start() {
       );
     }
 
-    app.use(
-      express.static(distPath, {
-        index: false,
-        setHeaders: (res, filePath) => {
-          const normalized = filePath.replace(/\\/g, '/').toLowerCase();
-          if (
-            normalized.includes('/data/') ||
-            normalized.includes('/icons/') ||
-            normalized.endsWith('/theme-init.js')
-          ) {
-            res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
-          } else {
-            res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-          }
-        },
-      })
-    );
+    if (fs.existsSync(distPath)) {
+      app.use(
+        express.static(distPath, {
+          index: false,
+          setHeaders: (res, filePath) => {
+            const normalized = filePath.replace(/\\/g, '/').toLowerCase();
+            if (
+              normalized.includes('/data/') ||
+              normalized.includes('/icons/') ||
+              normalized.endsWith('/theme-init.js')
+            ) {
+              res.setHeader('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400');
+            } else {
+              res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+            }
+          },
+        })
+      );
+    }
 
     app.get('*', (_req, res) => {
+      if (!fs.existsSync(indexHtmlPath)) {
+        return res.status(404).json({
+          error: 'Frontend web statis belum tersedia (dist/index.html tidak ditemukan).',
+        });
+      }
       res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-      res.sendFile(path.join(distPath, 'index.html'));
+      return res.sendFile(indexHtmlPath);
     });
   }
 

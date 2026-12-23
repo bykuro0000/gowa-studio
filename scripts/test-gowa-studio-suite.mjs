@@ -322,11 +322,114 @@ async function main() {
     });
 
     // =========================================================================
-    // 4. DESKTOP ROUTES & 1-CLICK PAIRING
+    // 4. DESKTOP ROUTES, SECURITY HARDENING, HMAC & 1-CLICK PAIRING
     // =========================================================================
-    console.log('[4/8] Desktop Routes, 1-Click Pairing & Extension ZIP Extract');
+    console.log('[4/8] Desktop Routes, Security Hardening, HMAC, 1-Click Pairing & Extension ZIP');
 
-    await checkAsync('1-Click pairing lifecycle issues single-pickup gwp_* token and verifies bearer header', async () => {
+    await checkAsync('Tauri CORS origins succeed while localhost.evil.com bypass attempts get 403', async () => {
+      const tauriWin = await originalFetch(`${baseUrl}/api/desktop/engine/config`, {
+        headers: { Origin: 'http://tauri.localhost' },
+      });
+      assert.equal(tauriWin.status, 200);
+      assert.equal(tauriWin.headers.get('access-control-allow-origin'), 'http://tauri.localhost');
+      const tauriWinBody = await tauriWin.json();
+      assert.ok(tauriWinBody.config.apiKey.startsWith('gw_waha_'));
+      assert.ok(tauriWinBody.config.webhookSecret.startsWith('gw_wh_'));
+
+      const tauriLinux = await originalFetch(`${baseUrl}/api/desktop/engine/config`, {
+        headers: { Origin: 'tauri://localhost' },
+      });
+      assert.equal(tauriLinux.status, 200);
+      assert.equal(tauriLinux.headers.get('access-control-allow-origin'), 'tauri://localhost');
+
+      for (const evilOrigin of [
+        'http://localhost.evil.com',
+        'http://127.0.0.1.evil.com',
+        'http://tauri.localhost.evil.com',
+        'https://evil.example',
+      ]) {
+        const evilRes = await originalFetch(`${baseUrl}/api/desktop/engine/config`, {
+          headers: { Origin: evilOrigin },
+        });
+        assert.equal(evilRes.status, 403, `Expected 403 for spoofed origin ${evilOrigin}`);
+      }
+    });
+
+    await checkAsync('Unpaired chrome-extension hides webhookSecret and cannot self-approve, read logs, extract, or control engine', async () => {
+      const extOrigin = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
+
+      // Unpaired extension can read apiKey for local auto-sync, but webhookSecret MUST be hidden
+      const extCfgRes = await originalFetch(`${baseUrl}/api/desktop/engine/config`, {
+        headers: { Origin: extOrigin },
+      });
+      assert.equal(extCfgRes.status, 200);
+      const extCfg = await extCfgRes.json();
+      assert.ok(extCfg.config.apiKey.startsWith('gw_waha_'));
+      assert.equal(extCfg.config.webhookSecret, '', 'Unpaired chrome-extension must not receive webhookSecret');
+
+      // Extension creates a pairing request, then tries to self-approve -> MUST be 403
+      const reqRes = await (
+        await originalFetch(`${baseUrl}/api/desktop/pair/request`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Origin: extOrigin },
+          body: JSON.stringify({ deviceName: 'Rogue Extension' }),
+        })
+      ).json();
+      assert.equal(reqRes.ok, true);
+
+      const selfApprove = await originalFetch(`${baseUrl}/api/desktop/pair/approve`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: extOrigin },
+        body: JSON.stringify({ requestId: reqRes.requestId }),
+      });
+      assert.equal(selfApprove.status, 403, 'chrome-extension origin must not be able to self-approve pairing');
+
+      const extPending = await originalFetch(`${baseUrl}/api/desktop/pair/pending`, {
+        headers: { Origin: extOrigin },
+      });
+      assert.equal(extPending.status, 403);
+
+      const extDevices = await originalFetch(`${baseUrl}/api/desktop/pair/devices`, {
+        headers: { Origin: extOrigin },
+      });
+      assert.equal(extDevices.status, 403);
+
+      const extReject = await originalFetch(`${baseUrl}/api/desktop/pair/reject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: extOrigin },
+        body: JSON.stringify({ requestId: reqRes.requestId }),
+      });
+      assert.equal(extReject.status, 403);
+
+      const extLogs = await originalFetch(`${baseUrl}/api/desktop/engine/logs`, {
+        headers: { Origin: extOrigin },
+      });
+      assert.equal(extLogs.status, 403);
+
+      const extStart = await originalFetch(`${baseUrl}/api/desktop/engine/start`, {
+        method: 'POST',
+        headers: { Origin: extOrigin },
+      });
+      assert.equal(extStart.status, 403);
+
+      const extExtract = await originalFetch(`${baseUrl}/api/desktop/extension/extract`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: extOrigin },
+        body: JSON.stringify({ targetDir: extractedExtDir }),
+      });
+      assert.equal(extExtract.status, 403);
+
+      // Clean up pending request from Desktop local origin
+      const localReject = await originalFetch(`${baseUrl}/api/desktop/pair/reject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ requestId: reqRes.requestId }),
+      });
+      assert.equal(localReject.status, 200);
+    });
+
+    await checkAsync('1-Click pairing lifecycle issues single-pickup gwp_* token, verifies bearer header, and blocks *PathOverride from paired extension', async () => {
+      const extOrigin = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
       const statusRes = await (await originalFetch(`${baseUrl}/api/desktop/status`)).json();
       assert.equal(statusRes.ok, true);
       assert.ok(statusRes.engine);
@@ -335,7 +438,7 @@ async function main() {
       const pairReq = await (
         await originalFetch(`${baseUrl}/api/desktop/pair/request`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', Origin: extOrigin },
           body: JSON.stringify({ deviceName: 'GoWa Test Chrome Extension' }),
         })
       ).json();
@@ -372,6 +475,104 @@ async function main() {
         headers: { 'X-Pair-Token': 'gwp_invalid_token' },
       });
       assert.equal(verifyBad.status, 401);
+
+      // Paired extension can read full config & logs, but still cannot modify *PathOverride
+      const pairedCfgRes = await originalFetch(`${baseUrl}/api/desktop/engine/config`, {
+        headers: { Origin: extOrigin, 'X-Pair-Token': poll1.credentials.pairToken },
+      });
+      assert.equal(pairedCfgRes.status, 200);
+      const pairedCfg = await pairedCfgRes.json();
+      assert.ok(pairedCfg.config.webhookSecret.startsWith('gw_wh_'));
+
+      const overrideAttempt = await originalFetch(`${baseUrl}/api/desktop/engine/config`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: extOrigin,
+          'X-Pair-Token': poll1.credentials.pairToken,
+        },
+        body: JSON.stringify({ gowsPathOverride: '/tmp/evil-bin' }),
+      });
+      assert.equal(overrideAttempt.status, 403, 'Paired extension must not be allowed to modify *PathOverride');
+    });
+
+    await checkAsync('Desktop mode /api/waha/webhook dynamically enforces desktop-engine-config HMAC secret', async () => {
+      const cryptoMod = await import('node:crypto');
+      const prevDesktop = process.env.GOWA_STUDIO_DESKTOP;
+      const prevEnvSecret = process.env.WAHA_WEBHOOK_SECRET;
+      try {
+        process.env.GOWA_STUDIO_DESKTOP = '1';
+        delete process.env.WAHA_WEBHOOK_SECRET;
+        const cfg = engineMod.loadDesktopEngineConfig();
+        const payloadStr = JSON.stringify({ event: 'session.status', session: 'default', payload: { status: 'WORKING' } });
+
+        const missingSig = await originalFetch(`${baseUrl}/api/waha/webhook`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payloadStr,
+        });
+        assert.equal(missingSig.status, 401, 'Webhook without HMAC signature must be rejected in Desktop mode');
+
+        const badSig = await originalFetch(`${baseUrl}/api/waha/webhook`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Webhook-Hmac': 'deadbeef' },
+          body: payloadStr,
+        });
+        assert.equal(badSig.status, 401);
+
+        const validHmac = cryptoMod.createHmac('sha512', cfg.webhookSecret).update(Buffer.from(payloadStr, 'utf-8')).digest('hex');
+        const goodSig = await originalFetch(`${baseUrl}/api/waha/webhook`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Webhook-Hmac': validHmac,
+            'X-Webhook-Hmac-Algorithm': 'sha512',
+          },
+          body: payloadStr,
+        });
+        assert.equal(goodSig.status, 200);
+        const goodBody = await goodSig.json();
+        assert.equal(goodBody.received, true);
+      } finally {
+        if (prevDesktop === undefined) delete process.env.GOWA_STUDIO_DESKTOP;
+        else process.env.GOWA_STUDIO_DESKTOP = prevDesktop;
+        if (prevEnvSecret === undefined) delete process.env.WAHA_WEBHOOK_SECRET;
+        else process.env.WAHA_WEBHOOK_SECRET = prevEnvSecret;
+      }
+    });
+
+    await checkAsync('/api/waha-proxy allows host.docker.internal on custom wahaPort and tags HTML 502 with errorKind html_response', async () => {
+      const httpMod = await import('node:http');
+      const prevCfg = engineMod.loadDesktopEngineConfig();
+      const mockHtmlServer = httpMod.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<html><body>Not WAHA JSON</body></html>');
+      });
+      await new Promise((resolve) => mockHtmlServer.listen(0, '127.0.0.1', resolve));
+      const mockPort = mockHtmlServer.address().port;
+
+      try {
+        engineMod.saveDesktopEngineConfig({ wahaPort: mockPort });
+        const dockerCustom = await validateProxyTargetUrl(
+          new URL(`http://host.docker.internal:${mockPort}/api/sessions`)
+        );
+        assert.equal(dockerCustom.ok, true, 'host.docker.internal should allow configured custom wahaPort');
+
+        const proxyRes = await originalFetch(`${baseUrl}/api/waha-proxy`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            targetUrl: `http://127.0.0.1:${mockPort}/api/sessions`,
+            method: 'GET',
+          }),
+        });
+        assert.equal(proxyRes.status, 502);
+        const proxyJson = await proxyRes.json();
+        assert.equal(proxyJson.errorKind, 'html_response');
+      } finally {
+        engineMod.saveDesktopEngineConfig({ wahaPort: prevCfg.wahaPort });
+        await new Promise((resolve) => mockHtmlServer.close(resolve));
+      }
     });
 
     await checkAsync('POST /api/desktop/extension/extract unpacks valid GoWa Studio MV3 extension ZIP', async () => {
@@ -386,7 +587,10 @@ async function main() {
         const body = await res.json();
         assert.equal(body.ok, true);
         assert.ok(body.fileCount > 0);
-        assert.equal(body.manifestVersion, '1.0.0');
+        const expectedManifestVersion = JSON.parse(
+          fs.readFileSync(path.join(ROOT_DIR, 'public/manifest.json'), 'utf-8')
+        ).version;
+        assert.equal(body.manifestVersion, expectedManifestVersion);
         assert.ok(fs.existsSync(path.join(extractedExtDir, 'manifest.json')));
       }
     });
@@ -602,11 +806,52 @@ async function main() {
     // =========================================================================
     console.log('[7/8] Desktop Packaging, LGPL FFmpeg, Systemd & Governance Docs');
 
-    check('Tauri config, LGPL bundler, Linux installer, and OSS governance files are valid', () => {
+    check('Tauri config, Rust launcher, engine manager, IS_PROD desktop mode, CSS dark variant, LGPL bundler, Linux installer, and OSS governance files are valid', () => {
       const tauriConf = JSON.parse(fs.readFileSync(path.join(ROOT_DIR, 'src-tauri/tauri.conf.json'), 'utf-8'));
       assert.equal(tauriConf.productName, 'GoWa Studio');
       assert.equal(tauriConf.identifier, 'io.gowastudio.desktop');
+      assert.equal(tauriConf.bundle.category, 'Utility');
+      assert.ok(tauriConf.bundle.shortDescription && tauriConf.bundle.shortDescription.length > 10);
+      assert.ok(tauriConf.bundle.longDescription && tauriConf.bundle.longDescription.length > 20);
       assert.ok(tauriConf.bundle.resources.includes('resources/extension/gowa-studio-chrome-extension.zip'));
+      assert.ok(tauriConf.bundle.linux.deb.depends.includes('libvips42t64 | libvips42'));
+      assert.equal(tauriConf.bundle.linux.deb.depends.includes('libwebkit2gtk-4.1-0'), false, 'deb.depends must not duplicate Tauri default deps');
+
+      const libRs = fs.readFileSync(path.join(ROOT_DIR, 'src-tauri/src/lib.rs'), 'utf-8');
+      assert.ok(libRs.includes('.env("NODE_ENV", "production")'), 'lib.rs must pass NODE_ENV=production to backend');
+      assert.ok(libRs.includes('backend.log'), 'lib.rs must redirect backend stdout/stderr to backend.log');
+      assert.ok(libRs.includes('"-TERM"'), 'lib.rs kill_backend must send SIGTERM before SIGKILL on Unix');
+      assert.ok(libRs.includes('/api/desktop/engine/stop'), 'lib.rs must call engine/stop before Windows taskkill');
+      assert.ok(libRs.includes('cwd.join("src-tauri").join("resources").join("waha-bundle")'));
+      assert.equal(libRs.includes('app_data_dir.join("waha-sessions")'), false, 'lib.rs must not create decoy waha-sessions dir');
+
+      const serverTs = fs.readFileSync(path.join(ROOT_DIR, 'server.ts'), 'utf-8');
+      assert.ok(
+        serverTs.includes("process.env.NODE_ENV === 'production' || process.env.GOWA_STUDIO_DESKTOP === '1'"),
+        'server.ts IS_PROD must be true when GOWA_STUDIO_DESKTOP=1'
+      );
+
+      const engineMgrTs = fs.readFileSync(path.join(ROOT_DIR, 'server/desktopEngineManager.ts'), 'utf-8');
+      assert.ok(engineMgrTs.includes('WAHA_LOCAL_STORE_BASE_DIR: wahaSessionsDir'), 'desktopEngineManager must set WAHA_LOCAL_STORE_BASE_DIR');
+      assert.ok(engineMgrTs.includes("WAHA_GOWS_PATH: ''"), 'desktopEngineManager must set WAHA_GOWS_PATH=""');
+      assert.ok(engineMgrTs.includes("WAHA_DASHBOARD_ENABLED: 'false'"));
+      assert.ok(engineMgrTs.includes("WHATSAPP_SWAGGER_ENABLED: 'true'"));
+      assert.ok(engineMgrTs.includes('WHATSAPP_PROXY_SERVER'));
+      assert.ok(engineMgrTs.includes('waitForTcpReady(\'127.0.0.1\', config.wahaPort, 30000)'));
+      assert.ok(engineMgrTs.includes('startInFlight'));
+      assert.ok(engineMgrTs.includes("path.join(root, 'node', 'bin', nodeBinName)"));
+
+      const redacted = engineMod.redactSecrets(
+        'WAHA_DASHBOARD_PASSWORD=supersecret WHATSAPP_SWAGGER_PASSWORD=swagpass'
+      );
+      assert.equal(redacted.includes('supersecret'), false, 'redactSecrets must mask WAHA_DASHBOARD_PASSWORD');
+      assert.equal(redacted.includes('swagpass'), false, 'redactSecrets must mask WHATSAPP_SWAGGER_PASSWORD');
+
+      const indexCss = fs.readFileSync(path.join(ROOT_DIR, 'src/index.css'), 'utf-8');
+      assert.ok(
+        indexCss.includes('@custom-variant dark (&:where(.theme-dark, .theme-dark *));'),
+        'index.css must map Tailwind v4 dark: variant to .theme-dark'
+      );
 
       const cargoToml = fs.readFileSync(path.join(ROOT_DIR, 'src-tauri/Cargo.toml'), 'utf-8');
       assert.ok(cargoToml.includes('name = "gowa-studio-desktop"'));
@@ -628,6 +873,9 @@ async function main() {
       const linuxScriptRaw = fs.readFileSync(linuxScriptPath, 'utf-8');
       assert.ok(linuxScriptRaw.includes('gowa-studio.service'));
       assert.ok(linuxScriptRaw.includes('GOWA_STUDIO_DESKTOP=1'));
+      assert.ok(linuxScriptRaw.includes('/usr/lib/GoWa Studio'), 'install-linux-headless.sh must detect standalone .deb install dir');
+      assert.ok(linuxScriptRaw.includes('ExecStart="$node_bin" "$server_entry"'), 'install-linux-headless.sh must quote ExecStart paths');
+      assert.ok(linuxScriptRaw.includes('GOWA_STUDIO_WAHA_BUNDLE_DIR'));
 
       const requiredDocs = [
         'LICENSE',
@@ -657,6 +905,49 @@ async function main() {
       const licenseText = fs.readFileSync(path.join(ROOT_DIR, 'LICENSE'), 'utf-8');
       assert.ok(licenseText.includes('Apache License'));
       assert.ok(licenseText.includes('Version 2.0, January 2004'));
+    });
+
+    await checkAsync('wahaClient fails fast on proxy html_response without retrying 3x and storage probes Tauri runtime', async () => {
+      const wahaClient = await import('../src/utils/wahaClient.ts');
+      const storageMod = await import('../src/utils/storage.ts');
+
+      let proxyAttempts = 0;
+      globalThis.fetch = async () => {
+        proxyAttempts += 1;
+        return new Response(
+          JSON.stringify({
+            error: 'Server target WAHA mengembalikan HTML.',
+            errorKind: 'html_response',
+          }),
+          { status: 502, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+
+      let caughtErr = null;
+      try {
+        await wahaClient.getWahaServerVersion(
+          { baseUrl: 'http://127.0.0.1:3000', apiKey: '', session: 'default', useProxy: true },
+          { useCache: false }
+        );
+      } catch (err) {
+        caughtErr = err;
+      }
+      assert.ok(caughtErr, 'Expected WahaApiError on proxy html_response');
+      assert.equal(caughtErr.kind, 'html_response');
+      assert.equal(proxyAttempts, 1, 'html_response from proxy must not be retried 3 times');
+
+      const prevLoc = globalThis.window.location;
+      const prevTauri = globalThis.window.__TAURI_INTERNALS__;
+      try {
+        globalThis.window.location = { protocol: 'http:', hostname: 'tauri.localhost', origin: 'http://tauri.localhost' };
+        globalThis.window.__TAURI_INTERNALS__ = {};
+        assert.equal(storageMod.shouldProbeNotesBackend(), true, 'Tauri Windows http://tauri.localhost must probe notes backend');
+      } finally {
+        if (prevLoc === undefined) delete globalThis.window.location;
+        else globalThis.window.location = prevLoc;
+        if (prevTauri === undefined) delete globalThis.window.__TAURI_INTERNALS__;
+        else globalThis.window.__TAURI_INTERNALS__ = prevTauri;
+      }
     });
 
     await checkAsync('bundle-waha-engine copyDirFiltered omits .git, .bin, and dangling symlinks', async () => {

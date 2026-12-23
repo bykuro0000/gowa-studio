@@ -99,6 +99,51 @@ let restartCount = 0;
 let lastEngineError: string | null = null;
 let logBuffer: DesktopEngineLogEntry[] = [];
 let stoppingRequested = false;
+let startInFlight: Promise<DesktopEngineStatus> | null = null;
+
+const SYNC_WAIT_BUF = (() => {
+  try {
+    return new Int32Array(new SharedArrayBuffer(4));
+  } catch {
+    return null;
+  }
+})();
+
+export function atomicRenameSyncWithRetry(src: string, dest: string, retries = 4): void {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      fs.renameSync(src, dest);
+      return;
+    } catch (err: any) {
+      const code = err?.code;
+      if ((code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') && attempt < retries) {
+        const delayMs = 40 * (attempt + 1);
+        if (SYNC_WAIT_BUF) {
+          try {
+            Atomics.wait(SYNC_WAIT_BUF, 0, 0, delayMs);
+          } catch {
+            // fallback busy wait if Atomics.wait disallowed
+            const until = Date.now() + delayMs;
+            while (Date.now() < until) {
+              // spin briefly
+            }
+          }
+        }
+        continue;
+      }
+      if (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') {
+        fs.copyFileSync(src, dest);
+        try {
+          fs.unlinkSync(src);
+        } catch {
+          // ignore temp cleanup failure
+        }
+        return;
+      }
+      throw err;
+    }
+  }
+}
 
 export function getCachedConfiguredWahaPort(): number {
   return cachedWahaPort;
@@ -130,7 +175,7 @@ function ensureDir(dirPath: string): void {
   }
 }
 
-function redactSecrets(text: string, config?: DesktopEngineConfig): string {
+export function redactSecrets(text: string, config?: DesktopEngineConfig): string {
   let out = String(text || '');
   if (config?.apiKey && config.apiKey.length >= 6) {
     out = out.split(config.apiKey).join('***REDACTED_KEY***');
@@ -138,6 +183,15 @@ function redactSecrets(text: string, config?: DesktopEngineConfig): string {
   if (config?.webhookSecret && config.webhookSecret.length >= 6) {
     out = out.split(config.webhookSecret).join('***REDACTED_SECRET***');
   }
+  // Redact auto-generated WAHA Dashboard / Swagger credentials and keys in engine stdout/stderr
+  out = out.replace(
+    /\b((?:WAHA_DASHBOARD|WHATSAPP_SWAGGER|WAHA_SWAGGER)_(?:PASSWORD|USERNAME)|WAHA_API_KEY|WHATSAPP_HOOK_HMAC_KEY)(\s*[:=]\s*['"]?)([^\s"',;]+)/gi,
+    '$1$2***REDACTED***'
+  );
+  out = out.replace(
+    /\b(Dashboard|Swagger)(\s+(?:password|username)\s*[:=]\s*['"]?)([^\s"',;]+)/gi,
+    '$1$2***REDACTED***'
+  );
   return out;
 }
 
@@ -351,7 +405,7 @@ export function saveDesktopEngineConfig(
   const filePath = getConfigFilePath();
   const tmpPath = `${filePath}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(merged, null, 2), 'utf-8');
-  fs.renameSync(tmpPath, filePath);
+  atomicRenameSyncWithRetry(tmpPath, filePath);
   cachedWahaPort = merged.wahaPort;
   return merged;
 }
@@ -392,10 +446,20 @@ export function detectBundledAssets(config?: DesktopEngineConfig): BundledAssets
   const ffmpegBinName = isWin ? 'ffmpeg.exe' : 'ffmpeg';
 
   const bundleRoots = [
+    process.env.GOWA_STUDIO_WAHA_BUNDLE_DIR || '',
     process.env.GOWA_STUDIO_WAHA_DIR || '',
     process.env.WAHA_BUNDLE_DIR || '',
     process.env.TAURI_RESOURCE_DIR
+      ? path.join(process.env.TAURI_RESOURCE_DIR, 'resources', 'waha-bundle')
+      : '',
+    process.env.TAURI_RESOURCE_DIR
       ? path.join(process.env.TAURI_RESOURCE_DIR, 'waha-bundle')
+      : '',
+    process.env.GOWA_STUDIO_RESOURCES_DIR
+      ? path.join(process.env.GOWA_STUDIO_RESOURCES_DIR, 'resources', 'waha-bundle')
+      : '',
+    process.env.GOWA_STUDIO_RESOURCES_DIR
+      ? path.join(process.env.GOWA_STUDIO_RESOURCES_DIR, 'waha-bundle')
       : '',
     path.resolve(process.cwd(), 'waha-bundle'),
     path.resolve(process.cwd(), 'resources', 'waha-bundle'),
@@ -425,6 +489,7 @@ export function detectBundledAssets(config?: DesktopEngineConfig): BundledAssets
       path.join(root, 'dist', 'main.js')
     );
     nodeCandidates.push(
+      path.join(root, 'node', 'bin', nodeBinName),
       path.join(root, 'node', nodeBinName),
       path.join(root, 'bin', nodeBinName)
     );
@@ -447,7 +512,30 @@ export function detectBundledAssets(config?: DesktopEngineConfig): BundledAssets
   const extensionZip = firstExistingFile([
     process.env.GOWA_STUDIO_EXTENSION_ZIP || '',
     process.env.TAURI_RESOURCE_DIR
+      ? path.join(
+          process.env.TAURI_RESOURCE_DIR,
+          'resources',
+          'extension',
+          'gowa-studio-chrome-extension.zip'
+        )
+      : '',
+    process.env.TAURI_RESOURCE_DIR
       ? path.join(process.env.TAURI_RESOURCE_DIR, 'extension', 'gowa-studio-chrome-extension.zip')
+      : '',
+    process.env.GOWA_STUDIO_RESOURCES_DIR
+      ? path.join(
+          process.env.GOWA_STUDIO_RESOURCES_DIR,
+          'resources',
+          'extension',
+          'gowa-studio-chrome-extension.zip'
+        )
+      : '',
+    process.env.GOWA_STUDIO_RESOURCES_DIR
+      ? path.join(
+          process.env.GOWA_STUDIO_RESOURCES_DIR,
+          'extension',
+          'gowa-studio-chrome-extension.zip'
+        )
       : '',
     path.resolve(process.cwd(), 'src-tauri', 'resources', 'extension', 'gowa-studio-chrome-extension.zip'),
     path.resolve(process.cwd(), 'dist', 'gowa-studio-extension.zip'),
@@ -505,9 +593,11 @@ export function probeLocalWahaPort(
       },
       (res) => {
         res.resume();
+        const statusCode = res.statusCode ?? null;
+        // Only treat 200 or 401 on /api/sessions as an actual WAHA instance
         resolve({
-          reachable: typeof res.statusCode === 'number' && res.statusCode > 0,
-          statusCode: res.statusCode ?? null,
+          reachable: statusCode === 200 || statusCode === 401,
+          statusCode,
         });
       }
     );
@@ -519,6 +609,22 @@ export function probeLocalWahaPort(
       resolve({ reachable: false, statusCode: null });
     });
     req.end();
+  });
+}
+
+function isTcpPortInUse(host: string, port: number, timeoutMs = 400): Promise<boolean> {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ host, port });
+    let settled = false;
+    const finish = (inUse: boolean) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      resolve(inUse);
+    };
+    sock.setTimeout(timeoutMs, () => finish(false));
+    sock.once('connect', () => finish(true));
+    sock.once('error', () => finish(false));
   });
 }
 
@@ -563,25 +669,39 @@ function waitForFileExists(filePath: string, timeoutMs = 8000): Promise<boolean>
 }
 
 function killProcessTree(child: ChildProcess | null, label: string): Promise<void> {
-  if (!child || child.killed || child.exitCode !== null) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) {
     return Promise.resolve();
   }
   const pid = child.pid;
   return new Promise((resolve) => {
     let settled = false;
+    let forceTimer: NodeJS.Timeout | null = null;
+    let postKillTimer: NodeJS.Timeout | null = null;
+
     const done = () => {
       if (settled) return;
       settled = true;
+      if (forceTimer) clearTimeout(forceTimer);
+      if (postKillTimer) clearTimeout(postKillTimer);
       resolve();
     };
+
     child.once('exit', done);
 
     try {
       if (process.platform === 'win32' && pid) {
-        spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+        const tk = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
           windowsHide: true,
           stdio: 'ignore',
-        }).once('exit', done);
+        });
+        tk.once('exit', () => {
+          if (child.exitCode !== null || child.signalCode !== null) {
+            done();
+            return;
+          }
+          postKillTimer = setTimeout(done, 1500);
+          postKillTimer.unref();
+        });
       } else {
         child.kill('SIGTERM');
       }
@@ -589,21 +709,39 @@ function killProcessTree(child: ChildProcess | null, label: string): Promise<voi
       appendEngineLog('manager', 'warn', `Error menghentikan ${label}: ${String(err)}`);
     }
 
-    const forceTimer = setTimeout(() => {
+    forceTimer = setTimeout(() => {
       try {
-        if (child.exitCode === null) {
+        if (child.exitCode === null && child.signalCode === null) {
           child.kill('SIGKILL');
+        } else {
+          done();
+          return;
         }
       } catch {
         // ignore
       }
-      done();
+      // Wait for the OS to reap the child and emit 'exit' before resolving
+      postKillTimer = setTimeout(done, 2000);
+      postKillTimer.unref();
     }, 3500);
     forceTimer.unref();
   });
 }
 
-export async function startWahaEngine(): Promise<DesktopEngineStatus> {
+export function startWahaEngine(): Promise<DesktopEngineStatus> {
+  if (startInFlight) {
+    return startInFlight;
+  }
+  const run = startWahaEngineInternal().finally(() => {
+    if (startInFlight === run) {
+      startInFlight = null;
+    }
+  });
+  startInFlight = run;
+  return run;
+}
+
+async function startWahaEngineInternal(): Promise<DesktopEngineStatus> {
   const config = loadDesktopEngineConfig();
   const assets = detectBundledAssets(config);
 
@@ -644,7 +782,15 @@ export async function startWahaEngine(): Promise<DesktopEngineStatus> {
 
   const transport = getGowsTransportEndpoint(config);
 
-  if (transport.mode === 'unix') {
+  if (transport.mode === 'tcp') {
+    const portBusy = await isTcpPortInUse('127.0.0.1', config.gowsPort);
+    if (portBusy) {
+      lastEngineError = `Port GOWS TCP ${config.gowsPort} sudah digunakan proses lain. Ubah Port GOWS di Desktop Hub lalu coba lagi.`;
+      engineState = 'error';
+      appendEngineLog('manager', 'error', lastEngineError, config);
+      return getDesktopEngineStatus();
+    }
+  } else {
     try {
       if (fs.existsSync(transport.endpoint)) {
         fs.unlinkSync(transport.endpoint);
@@ -670,6 +816,15 @@ export async function startWahaEngine(): Promise<DesktopEngineStatus> {
       ...process.env,
       TZ: config.timezone || 'Asia/Jakarta',
       WAHA_GOWS_SOCKET: transport.endpoint,
+      WAHA_GOWS_DEVICE_REQUIRE_FULL_SYNC: String(config.requireFullSync),
+      WAHA_GOWS_DEVICE_HISTORY_SYNC_FULL_SYNC_DAYS_LIMIT: String(config.historySyncFullDays),
+      ...(config.upstreamProxyUrl
+        ? {
+            HTTPS_PROXY: config.upstreamProxyUrl,
+            HTTP_PROXY: config.upstreamProxyUrl,
+            ALL_PROXY: config.upstreamProxyUrl,
+          }
+        : {}),
     },
   });
   gowsChild = gowsProc;
@@ -685,6 +840,7 @@ export async function startWahaEngine(): Promise<DesktopEngineStatus> {
     }
   });
   gowsProc.once('exit', (code, signal) => {
+    if (gowsChild !== gowsProc) return;
     gowsChild = null;
     if (!stoppingRequested) {
       appendEngineLog(
@@ -706,12 +862,14 @@ export async function startWahaEngine(): Promise<DesktopEngineStatus> {
       ? await waitForTcpReady('127.0.0.1', config.gowsPort, 9000)
       : await waitForFileExists(transport.endpoint, 9000);
 
-  if (!gowsReady) {
-    lastEngineError = `GOWS gagal membuka endpoint ${transport.endpoint} dalam 9 detik.`;
-    engineState = 'error';
-    appendEngineLog('manager', 'error', lastEngineError, config);
-    await killProcessTree(gowsChild, 'gows');
-    gowsChild = null;
+  if (!gowsReady || stoppingRequested) {
+    if (!stoppingRequested) {
+      lastEngineError = `GOWS gagal membuka endpoint ${transport.endpoint} dalam 9 detik.`;
+      engineState = 'error';
+      appendEngineLog('manager', 'error', lastEngineError, config);
+    }
+    await killProcessTree(gowsProc, 'gows');
+    if (gowsChild === gowsProc) gowsChild = null;
     return getDesktopEngineStatus();
   }
 
@@ -741,20 +899,28 @@ export async function startWahaEngine(): Promise<DesktopEngineStatus> {
       WHATSAPP_API_PORT: String(config.wahaPort),
       WHATSAPP_API_HOSTNAME: '127.0.0.1',
       WHATSAPP_DEFAULT_ENGINE: 'GOWS',
+      WAHA_GOWS_PATH: '',
       WAHA_GOWS_SOCKET: transport.endpoint,
       WAHA_GOWS_DEVICE_REQUIRE_FULL_SYNC: String(config.requireFullSync),
       WAHA_GOWS_DEVICE_HISTORY_SYNC_FULL_SYNC_DAYS_LIMIT: String(config.historySyncFullDays),
       WAHA_API_KEY: config.apiKey,
       WAHA_PRINT_QR: 'false',
+      WAHA_LOCAL_STORE_BASE_DIR: wahaSessionsDir,
       WHATSAPP_FILES_FOLDER: wahaFilesDir,
       WHATSAPP_SESSIONS_DIR: wahaSessionsDir,
       WHATSAPP_HOOK_URL: webhookUrl,
       WHATSAPP_HOOK_EVENTS: '*',
       WHATSAPP_HOOK_HMAC_KEY: config.webhookSecret,
-      WAHA_DASHBOARD_ENABLED: 'true',
-      WAHA_SWAGGER_ENABLED: 'true',
+      WAHA_DASHBOARD_ENABLED: 'false',
+      WHATSAPP_SWAGGER_ENABLED: 'true',
       ...(assets.ffmpegBinary ? { FFMPEG_PATH: assets.ffmpegBinary } : {}),
-      ...(config.upstreamProxyUrl ? { HTTPS_PROXY: config.upstreamProxyUrl } : {}),
+      ...(config.upstreamProxyUrl
+        ? {
+            WHATSAPP_PROXY_SERVER: config.upstreamProxyUrl,
+            HTTPS_PROXY: config.upstreamProxyUrl,
+            HTTP_PROXY: config.upstreamProxyUrl,
+          }
+        : {}),
     },
   });
   wahaChild = wahaProc;
@@ -770,21 +936,32 @@ export async function startWahaEngine(): Promise<DesktopEngineStatus> {
     }
   });
   wahaProc.once('exit', (code, signal) => {
+    if (wahaChild !== wahaProc) return;
     wahaChild = null;
     if (!stoppingRequested) {
       engineState = 'error';
       lastEngineError = `WAHA Server berhenti (code=${code ?? 'null'}, signal=${signal ?? 'none'})`;
       appendEngineLog('waha', 'error', lastEngineError, config);
-      void killProcessTree(gowsChild, 'gows');
+      const activeGows = gowsChild;
       gowsChild = null;
+      void killProcessTree(activeGows, 'gows');
     }
   });
 
-  const wahaReady = await waitForTcpReady('127.0.0.1', config.wahaPort, 15000);
-  if (!wahaReady) {
-    lastEngineError = `WAHA Server tidak merespons di port ${config.wahaPort} setelah 15 detik.`;
-    engineState = 'error';
-    appendEngineLog('manager', 'error', lastEngineError, config);
+  const wahaReady = await waitForTcpReady('127.0.0.1', config.wahaPort, 30000);
+  if (!wahaReady || stoppingRequested) {
+    if (!stoppingRequested) {
+      lastEngineError = `WAHA Server tidak merespons di port ${config.wahaPort} setelah 30 detik.`;
+      engineState = 'error';
+      appendEngineLog('manager', 'error', lastEngineError, config);
+    }
+    const prevStopping = stoppingRequested;
+    stoppingRequested = true;
+    await killProcessTree(wahaProc, 'waha');
+    if (wahaChild === wahaProc) wahaChild = null;
+    await killProcessTree(gowsProc, 'gows');
+    if (gowsChild === gowsProc) gowsChild = null;
+    stoppingRequested = prevStopping;
     return getDesktopEngineStatus();
   }
 
@@ -804,11 +981,13 @@ export async function stopWahaEngine(): Promise<DesktopEngineStatus> {
   stoppingRequested = true;
   appendEngineLog('manager', 'info', 'Menghentikan WAHA + GOWS Engine...');
 
-  await killProcessTree(wahaChild, 'waha');
+  const wahaToStop = wahaChild;
   wahaChild = null;
+  await killProcessTree(wahaToStop, 'waha');
 
-  await killProcessTree(gowsChild, 'gows');
+  const gowsToStop = gowsChild;
   gowsChild = null;
+  await killProcessTree(gowsToStop, 'gows');
 
   if (process.platform !== 'win32') {
     const sockPath = path.join(configuredDataDir, 'gows.sock');

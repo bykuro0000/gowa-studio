@@ -42,11 +42,13 @@ import {
   WahaConfig,
   extractPhoneFromChatId,
   getWahaConfig,
+  isExtensionOrigin,
   saveWahaConfig,
 } from '../utils/apiConfig';
 import {
   PendingPairingItem,
   approvePairingRequest,
+  getDesktopEngineConfigApi,
   listPendingPairings,
   probeLocalDesktopBackend,
   rejectPairingRequest,
@@ -372,8 +374,13 @@ export const WahaFonnteModal: React.FC<WahaFonnteModalProps> = ({
   const jobsRef = useRef<WahaScheduledJob[]>(scheduledJobs);
   const broadcastContactsRef = useRef<DynamicBlastContact[]>(broadcastContacts);
   broadcastContactsRef.current = broadcastContacts;
+  const connectionStateRef = useRef<WahaConnectionState>(connectionState);
+  connectionStateRef.current = connectionState;
   const didInitialOpenSyncRef = useRef(false);
   const didInitialLogMountRef = useRef(true);
+  const didAutoSyncDesktopCredsRef = useRef(false);
+  const prevDesktopReachableRef = useRef(false);
+  const prevEngineStateRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     jobsRef.current = scheduledJobs;
@@ -489,6 +496,9 @@ export const WahaFonnteModal: React.FC<WahaFonnteModalProps> = ({
     if (!isOpen) {
       diagnoseAbortRef.current?.abort();
       didInitialOpenSyncRef.current = false;
+      didAutoSyncDesktopCredsRef.current = false;
+      prevDesktopReachableRef.current = false;
+      prevEngineStateRef.current = undefined;
       setBroadcastTemplatePrefill(null);
       return;
     }
@@ -510,30 +520,98 @@ export const WahaFonnteModal: React.FC<WahaFonnteModalProps> = ({
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
+    let timerId: number | null = null;
+
     const pollDesktop = async () => {
       const probe = await probeLocalDesktopBackend();
       if (cancelled || !isMountedRef.current) return;
+
+      const wasReachable = prevDesktopReachableRef.current;
+      const prevEngineState = prevEngineStateRef.current;
+      prevDesktopReachableRef.current = probe.reachable;
+      prevEngineStateRef.current = probe.engineState;
       setDaemonAvailable(probe.reachable);
+
+      let triggeredRefresh = false;
+
       if (probe.reachable) {
-        try {
-          const res = await listPendingPairings();
-          if (!cancelled && isMountedRef.current) {
-            setPendingPairings(res.pending || []);
+        // Auto-sync local Desktop GOWS WAHA_API_KEY & baseUrl when targeting localhost/127.0.0.1
+        const currentCfg = getWahaConfig();
+        const isLocalTarget =
+          !currentCfg.baseUrl ||
+          /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(currentCfg.baseUrl);
+        const shouldAttemptSync =
+          isLocalTarget &&
+          (!didAutoSyncDesktopCredsRef.current || connectionStateRef.current === 'auth_required');
+
+        if (shouldAttemptSync) {
+          try {
+            const cfgRes = await getDesktopEngineConfigApi();
+            if (cancelled || !isMountedRef.current) return;
+            if (cfgRes?.ok && cfgRes.config?.apiKey) {
+              didAutoSyncDesktopCredsRef.current = true;
+              const desiredWahaUrl = cfgRes.wahaUrl || `http://127.0.0.1:${cfgRes.config.wahaPort}`;
+              const needsUpdate =
+                currentCfg.baseUrl !== desiredWahaUrl ||
+                currentCfg.apiKey !== cfgRes.config.apiKey ||
+                currentCfg.useProxy;
+              if (needsUpdate) {
+                const synced = saveWahaConfig({
+                  baseUrl: desiredWahaUrl,
+                  apiKey: cfgRes.config.apiKey,
+                  preferredEngine: 'GOWS',
+                  useProxy: false,
+                });
+                setConfig(synced);
+                triggeredRefresh = true;
+                void refreshWahaState(synced);
+              }
+            }
+          } catch {
+            // Will retry on next poll if backend config endpoint is not ready yet
           }
-        } catch {
-          // ignore pending pairing poll failures
+        }
+
+        // Auto-refresh WAHA state when backend comes online or engine transitions to running/external
+        const becameReachable = !wasReachable && probe.reachable;
+        const engineBecameReady =
+          (probe.engineState === 'running' || probe.engineState === 'external') &&
+          prevEngineState !== 'running' &&
+          prevEngineState !== 'external';
+        if (
+          !triggeredRefresh &&
+          (becameReachable || engineBecameReady) &&
+          connectionStateRef.current !== 'connected'
+        ) {
+          void refreshWahaState();
+        }
+
+        if (!isExtensionOrigin()) {
+          try {
+            const res = await listPendingPairings();
+            if (!cancelled && isMountedRef.current) {
+              setPendingPairings(res.pending || []);
+            }
+          } catch {
+            // ignore pending pairing poll failures
+          }
         }
       } else {
         setPendingPairings([]);
       }
+
+      if (!cancelled && isMountedRef.current) {
+        const nextDelayMs = !probe.reachable || probe.engineState === 'starting' ? 2500 : 6000;
+        timerId = window.setTimeout(() => void pollDesktop(), nextDelayMs);
+      }
     };
+
     void pollDesktop();
-    const timer = window.setInterval(() => void pollDesktop(), 6000);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timerId !== null) window.clearTimeout(timerId);
     };
-  }, [isOpen]);
+  }, [isOpen, refreshWahaState]);
 
   // Apply one-shot Broadcast or Single Target prefill cleanly
   useEffect(() => {

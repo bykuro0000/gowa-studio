@@ -51,7 +51,7 @@ export const ExtensionGuideModal: React.FC<ExtensionGuideModalProps> = ({
   "manifest_version": 3,
   "name": "GoWa Studio — WAHA GOWS & Workspace Assistant",
   "short_name": "GoWa Studio",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Asisten produktivitas ringan (Catatan Cepat, Jadwal, Tugas & Alarm, Tab Revolver) dan Gateway WAHA GOWS Lengkap dengan 1-Klik Desktop Pairing.",
   "permissions": [
     "storage",

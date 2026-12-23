@@ -3,6 +3,7 @@ import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import {
+  atomicRenameSyncWithRetry,
   getDesktopDataDir,
   loadDesktopEngineConfig,
 } from './desktopEngineManager';
@@ -265,7 +266,7 @@ function writeStore(filename: string, data: unknown): void {
   const p = filePath(filename);
   const tmp = `${p}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf-8');
-  fs.renameSync(tmp, p);
+  atomicRenameSyncWithRetry(tmp, p);
 }
 
 export function cleanDaemonPhone(raw: string): string {

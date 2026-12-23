@@ -6,6 +6,7 @@ import {
   WahaConfig,
   getWahaConfig,
   getApiBaseUrl,
+  isDesktopTauriRuntime,
   isOnlineStaticOrExtensionRuntime,
   normalizeWahaBaseUrl,
   cleanWhatsAppNumber,
@@ -521,6 +522,14 @@ function buildFriendlyWahaError(
     );
   }
 
+  if (status === 502 && parsedObj?.errorKind === 'html_response') {
+    return new WahaApiError(
+      detail ||
+        `Server ${baseUrl} mengembalikan HTML alih-alih JSON WAHA API. Periksa Base URL WAHA Anda.`,
+      { status, kind: 'html_response', baseUrl, detail: detail || undefined }
+    );
+  }
+
   if (status === 502 || status === 503) {
     return new WahaApiError(
       `Layanan server WAHA (${baseUrl}) sedang tidak tersedia sementara / cold-start (HTTP ${status}). ${detail || 'Coba beberapa detik lagi.'}`,
@@ -675,6 +684,7 @@ async function wahaRequest<T = any>(
 
       if (cfg.useProxy) {
         const apiBase = getApiBaseUrl();
+        const canFallbackDirect = isOnlineStaticOrExtensionRuntime() || isDesktopTauriRuntime();
         let shouldFallbackDirect = false;
         try {
           response = await fetch(`${apiBase}/api/waha-proxy`, {
@@ -691,14 +701,19 @@ async function wahaRequest<T = any>(
             signal: controller.signal,
           });
           const proxyCt = (response.headers.get('content-type') || '').toLowerCase();
-          if (
-            isOnlineStaticOrExtensionRuntime() &&
-            (proxyCt.includes('text/html') || response.status === 404 || response.status === 405)
-          ) {
-            shouldFallbackDirect = true;
+          if (canFallbackDirect) {
+            if (proxyCt.includes('text/html') || response.status === 404 || response.status === 405) {
+              shouldFallbackDirect = true;
+            } else if (response.status === 403) {
+              const cloneText = await response.clone().text().catch(() => '');
+              const parsed403 = safeJsonParse<Record<string, unknown>>(cloneText);
+              if (parsed403 && typeof parsed403.error === 'string' && parsed403.statusCode === undefined) {
+                shouldFallbackDirect = true;
+              }
+            }
           }
         } catch (proxyErr) {
-          if (isOnlineStaticOrExtensionRuntime() && !controller.signal.aborted) {
+          if (canFallbackDirect && !controller.signal.aborted) {
             shouldFallbackDirect = true;
           } else {
             throw proxyErr;
@@ -706,6 +721,7 @@ async function wahaRequest<T = any>(
         }
 
         if (shouldFallbackDirect || !response) {
+          await response?.body?.cancel().catch(() => {});
           usedProxy = false;
           response = await fetch(targetUrl, {
             method,
@@ -723,8 +739,23 @@ async function wahaRequest<T = any>(
         });
       }
 
+      // Detect proxy-reported html_response on HTTP 502 immediately so it is never retried 3x
+      let preReadErrorText: string | null = null;
+      let isProxyHtmlResponse = false;
+      if (usedProxy && response.status === 502) {
+        const ct = (response.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('application/json')) {
+          preReadErrorText = await response.text().catch(() => '');
+          const parsed502 = safeJsonParse<Record<string, unknown>>(preReadErrorText);
+          if (parsed502?.errorKind === 'html_response') {
+            isProxyHtmlResponse = true;
+          }
+        }
+      }
+
       // Transient GET retry (e.g. Cloud Run 503 cold-start / brief upstream restart)
       if (
+        !isProxyHtmlResponse &&
         attempt < maxAttempts &&
         TRANSIENT_STATUSES.has(response.status) &&
         !options.signal?.aborted
@@ -733,7 +764,9 @@ async function wahaRequest<T = any>(
         const baseBackoff = attempt === 1 ? 450 : 1100;
         const backoffMs = retryAfterMs ?? baseBackoff + Math.floor(Math.random() * 250);
         // Consume/cancel body to release socket before retrying
-        await response.text().catch(() => '');
+        if (preReadErrorText === null) {
+          await response.text().catch(() => '');
+        }
         clearTimeout(timer);
         if (options.signal) options.signal.removeEventListener('abort', onCallerAbort);
         const slept = await sleepAbortable(backoffMs, options.signal);
@@ -759,7 +792,7 @@ async function wahaRequest<T = any>(
       }
 
       if (!response.ok) {
-        const text = await response.text().catch(() => '');
+        const text = preReadErrorText ?? (await response.text().catch(() => ''));
         throw buildFriendlyWahaError(response.status, text, baseUrl, usedProxy, endpointPath);
       }
 
@@ -3818,7 +3851,8 @@ export function connectWahaWebSocket(
       }
       if (config.apiKey) qs.set('x-api-key', config.apiKey);
 
-      const wsUrl = `${wsProto}//${parsed.host}/ws?${qs.toString()}`;
+      const basePath = parsed.pathname.replace(/\/+$/, '');
+      const wsUrl = `${wsProto}//${parsed.host}${basePath}/ws?${qs.toString()}`;
       socket = new WebSocket(wsUrl);
 
       socket.onopen = () => {

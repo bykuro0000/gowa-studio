@@ -1,6 +1,6 @@
 [package]
 name = "gowa-studio-desktop"
-version = "1.0.0"
+version = "1.0.1"
 description = "GoWa Studio Desktop - Native WAHA GOWS Suite & Chrome Extension Connector"
 authors = ["GoWa Studio Contributors"]
 license = "Apache-2.0"

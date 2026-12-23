@@ -1,6 +1,7 @@
 @import "tailwindcss" source(none);
 @source "../index.html";
 @source "./";
+@custom-variant dark (&:where(.theme-dark, .theme-dark *));
 
 @theme inline {
   --color-background: var(--background);
@@ -515,6 +516,7 @@ html.theme-light .bg-purple-950,
 html.theme-light .bg-purple-950\/20,
 html.theme-light .bg-purple-950\/80,
 html.theme-light .bg-violet-950,
+html.theme-light .bg-violet-950\/70,
 html.theme-light .bg-violet-950\/80 {
   background-color: #F5F3FF !important;
   border-color: #DDD6FE !important;
@@ -678,7 +680,8 @@ html.theme-light .text-amber-400 {
 }
 
 html.theme-light .text-orange-200,
-html.theme-light .text-orange-300 {
+html.theme-light .text-orange-300,
+html.theme-light .text-orange-400 {
   color: #C2410C !important;
 }
 
@@ -695,6 +698,7 @@ html.theme-light .text-emerald-400 {
 html.theme-light .text-purple-200,
 html.theme-light .text-purple-300,
 html.theme-light .text-purple-400,
+html.theme-light .text-violet-100,
 html.theme-light .text-violet-200,
 html.theme-light .text-violet-300,
 html.theme-light .text-violet-400 {
@@ -725,7 +729,8 @@ html.theme-light .text-red-400 {
 html.theme-light .text-teal-200,
 html.theme-light .text-teal-300,
 html.theme-light .text-teal-400,
-html.theme-light .text-cyan-300 {
+html.theme-light .text-cyan-300,
+html.theme-light .text-cyan-400 {
   color: #0F766E !important;
 }
 

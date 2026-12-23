@@ -191,7 +191,7 @@ export class ErrorBoundary extends Component<Props, State> {
                 <ShieldCheck className="w-3 h-3" />
                 <span>Browser &amp; Cloud Data Protected</span>
               </span>
-              <span>GoWa Studio v1.0.0</span>
+              <span>GoWa Studio v1.0.1</span>
             </div>
           </div>
         </div>

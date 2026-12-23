@@ -51,7 +51,7 @@ import {
   WahaWebhookEventEntry,
   clearWahaSendLogs,
   clearWahaWebhookEvents,
-  getWahaServerVersion,
+  diagnoseWahaConnection,
   getWahaSession,
   getWahaWebhookEvents,
   isWahaAbortError,
@@ -79,7 +79,7 @@ import {
   matchAutoReplyRule,
   saveAutoReplyRulesToStorage,
 } from '../../utils/deviceStorage';
-import { saveServerAutoReply } from '../../utils/desktopBridge';
+import { getDesktopEngineConfigApi, saveServerAutoReply } from '../../utils/desktopBridge';
 import { WahaPanelConnectionState } from './WahaPanelShared';
 
 type SnippetLang = 'curl' | 'fetch' | 'php';
@@ -938,22 +938,44 @@ export const WahaAutomationPanel = React.memo<WahaAutomationPanelProps>(({
       session: formSession,
       useProxy: formUseProxy,
     });
+    setFormBaseUrl(nextCfg.baseUrl);
+    setFormApiKey(nextCfg.apiKey);
+    setFormSession(nextCfg.session);
+    setFormUseProxy(nextCfg.useProxy);
+
     setIsTestingConn(true);
     setConnTestMsg('');
     setConnTestTone(null);
     try {
-      const ver = await getWahaServerVersion(nextCfg, {
-        useCache: false,
-        signal: controller.signal,
-      });
+      const diag = await diagnoseWahaConnection(nextCfg, controller.signal);
       if (controller.signal.aborted || !isMountedRef.current) return;
-      const summary = `Terhubung ke WAHA ${ver.version || ''} (Driver: ${ver.engine || 'default'}${
-        ver.tier ? ` · Tier: ${ver.tier}` : ''
-      })`;
-      setConnTestMsg(summary);
-      setConnTestTone('ok');
-      await onConfigSaved(nextCfg);
-      if (isMountedRef.current) onShowToast(summary, 'success');
+
+      if (diag.state === 'connected') {
+        const ver = diag.version;
+        const summary = `Terhubung ke WAHA ${ver?.version || ''} (Driver: ${ver?.engine || 'default'}${
+          ver?.tier ? ` · Tier: ${ver.tier}` : ''
+        } · ${diag.sessions.length} sesi)`;
+        setConnTestMsg(summary);
+        setConnTestTone('ok');
+        await onConfigSaved(nextCfg);
+        if (isMountedRef.current) onShowToast(summary, 'success');
+      } else if (diag.state === 'auth_required') {
+        const errMsg =
+          diag.errorMessage ||
+          'API Key WAHA tidak valid atau belum diisi (HTTP 401). Periksa X-Api-Key Anda.';
+        setConnTestMsg(errMsg);
+        setConnTestTone('auth');
+        await onConfigSaved(nextCfg);
+        if (isMountedRef.current) onShowToast(errMsg, 'error');
+      } else {
+        const errMsg =
+          diag.errorMessage ||
+          'Gagal terhubung ke server WAHA. Periksa URL, X-Api-Key, atau pengaturan CORS.';
+        setConnTestMsg(errMsg);
+        setConnTestTone('err');
+        await onConfigSaved(nextCfg);
+        if (isMountedRef.current) onShowToast(errMsg, 'error');
+      }
     } catch (err: any) {
       if (isWahaAbortError(err) || controller.signal.aborted || !isMountedRef.current) return;
       const errMsg =
@@ -2082,8 +2104,24 @@ export const WahaAutomationPanel = React.memo<WahaAutomationPanelProps>(({
               <button
                 type="button"
                 onClick={() => {
-                  setFormBaseUrl(LOCAL_DESKTOP_WAHA_URL);
-                  setFormUseProxy(false);
+                  void (async () => {
+                    setFormBaseUrl(LOCAL_DESKTOP_WAHA_URL);
+                    setFormUseProxy(false);
+                    try {
+                      const cfgRes = await getDesktopEngineConfigApi();
+                      if (!isMountedRef.current) return;
+                      if (cfgRes?.ok) {
+                        const localUrl = cfgRes.wahaUrl || LOCAL_DESKTOP_WAHA_URL;
+                        setFormBaseUrl(localUrl);
+                        if (cfgRes.config?.apiKey) {
+                          setFormApiKey(cfgRes.config.apiKey);
+                          onShowToast('URL & API Key WAHA GOWS lokal berhasil disinkronkan.', 'success');
+                        }
+                      }
+                    } catch {
+                      // Desktop backend offline; keep default local URL without clearing manual key
+                    }
+                  })();
                 }}
                 className={`px-3 py-1.5 min-h-[34px] rounded-lg border text-[11px] cursor-pointer transition-colors ${
                   isLocalPreset

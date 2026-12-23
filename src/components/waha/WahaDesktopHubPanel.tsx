@@ -26,10 +26,10 @@ import {
 import {
   DEFAULT_WAHA_URL,
   WahaConfig,
-  getApiBaseUrl,
   isDesktopTauriRuntime,
   isExtensionOrigin,
 } from '../../utils/apiConfig';
+import { downloadExtensionZip } from '../../utils/storage';
 import {
   DaemonAutomationStateView,
   DesktopEngineConfigView,
@@ -104,6 +104,8 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
   const [engineStatus, setEngineStatus] = useState<DesktopEngineStatusView | null>(null);
   const [daemonState, setDaemonState] = useState<DaemonAutomationStateView | null>(null);
   const [engineCfg, setEngineCfg] = useState<DesktopEngineConfigView | null>(null);
+  const [wahaPortInput, setWahaPortInput] = useState('3000');
+  const [gowsPortInput, setGowsPortInput] = useState('3009');
   const [showSecrets, setShowSecrets] = useState(false);
 
   const [logs, setLogs] = useState<DesktopEngineLogLine[]>([]);
@@ -119,9 +121,10 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
   const [pairCode, setPairCode] = useState<string | null>(null);
   const [pairStatusMsg, setPairStatusMsg] = useState<string>('');
 
-  // Extract extension zip state
+  // Extract & download extension zip state
   const [extractDir, setExtractDir] = useState('');
   const [extracting, setExtracting] = useState(false);
+  const [downloadingZip, setDownloadingZip] = useState(false);
   const [extractedResult, setExtractedResult] = useState<{
     extractedDir: string;
     fileCount: number;
@@ -140,11 +143,15 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
       const [cfgRes, logsRes, pendingRes, devicesRes] = await Promise.allSettled([
         getDesktopEngineConfigApi(),
         getDesktopEngineLogsApi(200),
-        listPendingPairings(),
-        listPairedDevices(),
+        isExt ? Promise.resolve({ ok: true, pending: [] as PendingPairingItem[] }) : listPendingPairings(),
+        isExt ? Promise.resolve({ ok: true, devices: [] as PairedDeviceView[] }) : listPairedDevices(),
       ]);
 
-      if (cfgRes.status === 'fulfilled') setEngineCfg(cfgRes.value.config);
+      if (cfgRes.status === 'fulfilled') {
+        setEngineCfg(cfgRes.value.config);
+        setWahaPortInput(String(cfgRes.value.config.wahaPort));
+        setGowsPortInput(String(cfgRes.value.config.gowsPort));
+      }
       if (logsRes.status === 'fulfilled') setLogs(logsRes.value.logs);
       if (pendingRes.status === 'fulfilled') setPendingPairings(pendingRes.value.pending);
       if (devicesRes.status === 'fulfilled') setPairedDevices(devicesRes.value.devices);
@@ -153,11 +160,20 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [isExt]);
 
   useEffect(() => {
     void loadAllDesktopInfo();
   }, [loadAllDesktopInfo]);
+
+  // Auto-retry every 2.5s while backend is unreachable (e.g. still booting on app launch)
+  useEffect(() => {
+    if (backendReachable !== false) return;
+    const timer = setInterval(() => {
+      void loadAllDesktopInfo();
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [backendReachable, loadAllDesktopInfo]);
 
   useEffect(() => {
     if (!backendReachable || !autoRefreshLogs) return;
@@ -168,11 +184,11 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
           setDaemonState(r.daemon);
         }),
         getDesktopEngineLogsApi(200).then((r) => setLogs(r.logs)),
-        listPendingPairings().then((r) => setPendingPairings(r.pending)),
+        ...(isExt ? [] : [listPendingPairings().then((r) => setPendingPairings(r.pending))]),
       ]);
     }, 4000);
     return () => clearInterval(timer);
-  }, [backendReachable, autoRefreshLogs]);
+  }, [backendReachable, autoRefreshLogs, isExt]);
 
   // Poll client-side pairing request until approved/rejected/expired
   useEffect(() => {
@@ -193,7 +209,6 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
             useProxy: false,
           });
           onShowToast('Berhasil terhubung ke Desktop WAHA + GOWS!', 'success');
-          onRefreshConnection();
           void loadAllDesktopInfo();
         } else if (res.status === 'rejected') {
           setPairRequestId(null);
@@ -210,7 +225,7 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
       }
     }, 2000);
     return () => clearInterval(timer);
-  }, [pairRequestId, pairTargetUrl, onSaveConfig, onRefreshConnection, onShowToast, loadAllDesktopInfo]);
+  }, [pairRequestId, pairTargetUrl, onSaveConfig, onShowToast, loadAllDesktopInfo]);
 
   const handleEngineControl = async (action: 'start' | 'stop' | 'restart') => {
     setActionBusy(action);
@@ -236,17 +251,51 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
 
   const handleSaveEngineConfig = async () => {
     if (!engineCfg) return;
+    const parsedWahaPort = Number(wahaPortInput);
+    const parsedGowsPort = Number(gowsPortInput);
+    if (!Number.isInteger(parsedWahaPort) || parsedWahaPort < 1024 || parsedWahaPort > 65535) {
+      onShowToast('Port WAHA REST harus berupa angka antara 1024 hingga 65535.', 'error');
+      return;
+    }
+    if (!Number.isInteger(parsedGowsPort) || parsedGowsPort < 1024 || parsedGowsPort > 65535) {
+      onShowToast('Port GOWS gRPC harus berupa angka antara 1024 hingga 65535.', 'error');
+      return;
+    }
+
+    const payload: DesktopEngineConfigView = {
+      ...engineCfg,
+      wahaPort: parsedWahaPort,
+      gowsPort: parsedGowsPort,
+    };
+
     setActionBusy('saveCfg');
     try {
-      const res = await saveDesktopEngineConfigApi(engineCfg);
+      const wasRunning = engineStatus?.state === 'running';
+      const res = await saveDesktopEngineConfigApi(payload);
       setEngineCfg(res.config);
-      setEngineStatus(res.status);
+      setWahaPortInput(String(res.config.wahaPort));
+      setGowsPortInput(String(res.config.gowsPort));
+      let latestStatus = res.status;
+      setEngineStatus(latestStatus);
+
+      if (wasRunning) {
+        const restartRes = await controlDesktopEngine('restart');
+        latestStatus = restartRes.status;
+        setEngineStatus(latestStatus);
+      }
+
       onSaveConfig({
         baseUrl: `http://127.0.0.1:${res.config.wahaPort}`,
         apiKey: res.config.apiKey,
         preferredEngine: 'GOWS',
+        useProxy: false,
       });
-      onShowToast('Konfigurasi Engine GOWS disimpan & disinkronkan.', 'success');
+      onShowToast(
+        wasRunning
+          ? 'Konfigurasi Engine GOWS disimpan & engine di-restart otomatis.'
+          : 'Konfigurasi Engine GOWS disimpan & disinkronkan.',
+        latestStatus.state === 'error' ? 'error' : 'success'
+      );
     } catch (err: any) {
       onShowToast(err?.message || 'Gagal menyimpan konfigurasi.', 'error');
     } finally {
@@ -264,7 +313,50 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
       useProxy: false,
     });
     onShowToast('WAHA Center terhubung ke GOWS Lokal.', 'success');
-    onRefreshConnection();
+  };
+
+  const handleUseStandaloneLocalWaha = async () => {
+    try {
+      const cfgRes = await getDesktopEngineConfigApi();
+      if (cfgRes?.ok && cfgRes.config?.apiKey) {
+        const localUrl = cfgRes.wahaUrl || `http://127.0.0.1:${cfgRes.config.wahaPort}`;
+        onSaveConfig({
+          baseUrl: localUrl,
+          apiKey: cfgRes.config.apiKey,
+          preferredEngine: 'GOWS',
+          useProxy: false,
+        });
+        onShowToast(`Endpoint & API Key WAHA GOWS disinkronkan ke ${localUrl}.`, 'success');
+        return;
+      }
+    } catch {
+      // Desktop backend not reachable; fall back to standalone default local WAHA URL
+    }
+    onSaveConfig({
+      baseUrl: DEFAULT_WAHA_URL,
+      preferredEngine: 'GOWS',
+      useProxy: false,
+    });
+    onShowToast(`Endpoint WAHA GOWS diatur ke ${DEFAULT_WAHA_URL}.`, 'success');
+  };
+
+  const handleDownloadExtensionZip = async () => {
+    setDownloadingZip(true);
+    try {
+      const ok = await downloadExtensionZip();
+      if (ok) {
+        onShowToast('Mengunduh gowa-studio-chrome-extension.zip...', 'success');
+      } else {
+        onShowToast(
+          'Paket ZIP Ekstensi Chrome belum tersedia. Jalankan npm run build terlebih dahulu.',
+          'error'
+        );
+      }
+    } catch (err: any) {
+      onShowToast(err?.message || 'Gagal mengunduh ZIP Ekstensi Chrome.', 'error');
+    } finally {
+      setDownloadingZip(false);
+    }
   };
 
   const handleExtractExtension = async () => {
@@ -390,7 +482,7 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
             <button
               type="button"
               onClick={() => void loadAllDesktopInfo()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-700 dark:text-zinc-200 border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               Refresh
@@ -486,7 +578,7 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
               Menjalankan WAHA GOWS Lokal Secara Mandiri ({DEFAULT_WAHA_URL})?
             </div>
             <p className="text-[11px] text-zinc-600 dark:text-zinc-300 leading-relaxed">
-              Backend Desktop Hub (<code className="font-mono">127.0.0.1:3030</code>) saat ini tidak aktif.
+              Backend Desktop Hub (<code className="font-mono">127.0.0.1:3030</code>) saat ini tidak aktif (mencoba ulang otomatis tiap 2,5 detik).
               Jika Anda menjalankan WAHA GOWS langsung di <code className="font-mono">{DEFAULT_WAHA_URL}</code>{' '}
               (Docker atau binary native), hubungkan langsung dengan satu klik atau atur API Key di tab{' '}
               <strong>Pengaturan</strong>.
@@ -494,15 +586,7 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
           </div>
           <button
             type="button"
-            onClick={() => {
-              onSaveConfig({
-                baseUrl: DEFAULT_WAHA_URL,
-                preferredEngine: 'GOWS',
-                useProxy: false,
-              });
-              onShowToast(`Endpoint WAHA GOWS diatur ke ${DEFAULT_WAHA_URL}.`, 'success');
-              onRefreshConnection();
-            }}
+            onClick={() => void handleUseStandaloneLocalWaha()}
             className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 text-white shrink-0 cursor-pointer"
           >
             <Play className="w-3.5 h-3.5" />
@@ -538,7 +622,7 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
               value={pairTargetUrl}
               onChange={(e) => setPairTargetUrl(e.target.value)}
               placeholder="http://127.0.0.1:3030"
-              className="w-full px-3 py-2 text-xs rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 font-mono"
+              className="w-full px-3 py-2 text-xs rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 font-mono"
             />
           </div>
           <button
@@ -589,7 +673,7 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
                   value={extractDir}
                   onChange={(e) => setExtractDir(e.target.value)}
                   placeholder="Folder tujuan (kosong = ~/GoWa-Studio-Chrome-Extension)"
-                  className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 font-mono"
+                  className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 font-mono"
                 />
                 <button
                   type="button"
@@ -607,14 +691,19 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
               </div>
               <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500">
                 <span>Lalu buka chrome://extensions → Developer mode → Load unpacked.</span>
-                <a
-                  href={`${getApiBaseUrl()}/api/extension/download`}
-                  download="gowa-studio-chrome-extension.zip"
-                  className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 hover:underline font-medium shrink-0"
+                <button
+                  type="button"
+                  disabled={downloadingZip}
+                  onClick={() => void handleDownloadExtensionZip()}
+                  className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 hover:underline font-medium shrink-0 disabled:opacity-50 cursor-pointer"
                 >
-                  <Download className="w-3 h-3" />
+                  {downloadingZip ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Download className="w-3 h-3" />
+                  )}
                   Unduh ZIP
-                </a>
+                </button>
               </div>
               {extractedResult && (
                 <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-800 dark:text-emerald-300 space-y-1">
@@ -716,7 +805,7 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
                 <button
                   type="button"
                   onClick={handleApplyCredentialsToLocalUi}
-                  className="text-[11px] text-emerald-400 hover:underline font-medium"
+                  className="text-[11px] text-emerald-600 dark:text-emerald-400 hover:underline font-medium"
                 >
                   Terapkan ke Panel WAHA Ini →
                 </button>
@@ -727,11 +816,24 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
                   <label className="block text-[11px] text-zinc-500 mb-1">Port WAHA REST</label>
                   <input
                     type="number"
-                    value={engineCfg.wahaPort}
-                    onChange={(e) =>
-                      setEngineCfg({ ...engineCfg, wahaPort: Number(e.target.value) || 3000 })
-                    }
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 font-mono"
+                    min={1024}
+                    max={65535}
+                    value={wahaPortInput}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setWahaPortInput(raw);
+                      const num = Number(raw);
+                      if (Number.isInteger(num) && num >= 1024 && num <= 65535) {
+                        setEngineCfg({ ...engineCfg, wahaPort: num });
+                      }
+                    }}
+                    onBlur={() => {
+                      const num = Number(wahaPortInput);
+                      if (!Number.isInteger(num) || num < 1024 || num > 65535) {
+                        setWahaPortInput(String(engineCfg.wahaPort));
+                      }
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 font-mono"
                   />
                 </div>
                 <div>
@@ -740,11 +842,24 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
                   </label>
                   <input
                     type="number"
-                    value={engineCfg.gowsPort}
-                    onChange={(e) =>
-                      setEngineCfg({ ...engineCfg, gowsPort: Number(e.target.value) || 3009 })
-                    }
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 font-mono"
+                    min={1024}
+                    max={65535}
+                    value={gowsPortInput}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setGowsPortInput(raw);
+                      const num = Number(raw);
+                      if (Number.isInteger(num) && num >= 1024 && num <= 65535) {
+                        setEngineCfg({ ...engineCfg, gowsPort: num });
+                      }
+                    }}
+                    onBlur={() => {
+                      const num = Number(gowsPortInput);
+                      if (!Number.isInteger(num) || num < 1024 || num > 65535) {
+                        setGowsPortInput(String(engineCfg.gowsPort));
+                      }
+                    }}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 font-mono"
                   />
                 </div>
                 <div>
@@ -760,7 +875,7 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
                         historySyncFullDays: Math.max(0, Number(e.target.value) || 0),
                       })
                     }
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 font-mono"
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 font-mono"
                   />
                 </div>
                 <div>
@@ -772,7 +887,7 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
                       setEngineCfg({ ...engineCfg, upstreamProxyUrl: e.target.value })
                     }
                     placeholder="Opsional: socks5://127.0.0.1:9050"
-                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 font-mono"
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 font-mono"
                   />
                 </div>
               </div>
@@ -784,7 +899,7 @@ export const WahaDesktopHubPanel: React.FC<WahaDesktopHubPanelProps> = ({
                     type={showSecrets ? 'text' : 'password'}
                     value={engineCfg.apiKey}
                     onChange={(e) => setEngineCfg({ ...engineCfg, apiKey: e.target.value })}
-                    className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 font-mono"
+                    className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 font-mono"
                   />
                   <button
                     type="button"

@@ -1,11 +1,12 @@
 use serde::Serialize;
-use std::fs;
-use std::io::Write;
-use std::net::{SocketAddr, TcpStream};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
@@ -35,6 +36,21 @@ struct DesktopState {
     app_data_dir: PathBuf,
     resource_dir: PathBuf,
     backend_port: u16,
+    tray_available: Arc<AtomicBool>,
+}
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn append_backend_log_line(app_data_dir: &Path, message: &str) {
+    let log_path = app_data_dir.join("backend.log");
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let _ = writeln!(file, "[ts={}] {}", unix_timestamp_secs(), message);
+    }
 }
 
 fn find_extension_zip(resource_dir: &Path, app_data_dir: &Path) -> PathBuf {
@@ -80,9 +96,15 @@ fn find_waha_bundle_dir(resource_dir: &Path) -> PathBuf {
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        let dev_candidate = cwd.join("src-tauri").join("waha-bundle");
-        if dev_candidate.exists() {
-            return dev_candidate;
+        let dev_candidates = [
+            cwd.join("src-tauri").join("resources").join("waha-bundle"),
+            cwd.join("src-tauri").join("waha-bundle"),
+            cwd.join("resources").join("waha-bundle"),
+        ];
+        for dev_candidate in &dev_candidates {
+            if dev_candidate.exists() {
+                return dev_candidate.clone();
+            }
         }
     }
     candidates[0].clone()
@@ -152,13 +174,45 @@ fn wait_for_backend_tcp(port: u16, timeout_ms: u64) -> bool {
     false
 }
 
+fn open_backend_log_stdio(
+    app_data_dir: &Path,
+    port: u16,
+    node_bin: &Path,
+    server_entry: &Path,
+) -> (Stdio, Stdio) {
+    let log_path = app_data_dir.join("backend.log");
+    match OpenOptions::new().create(true).append(true).open(&log_path) {
+        Ok(mut file) => {
+            let _ = writeln!(
+                file,
+                "\n=== GoWa Studio Desktop Backend Boot (ts={}, port={}, node={}, entry={}) ===",
+                unix_timestamp_secs(),
+                port,
+                node_bin.display(),
+                server_entry.display()
+            );
+            let _ = file.flush();
+            match file.try_clone() {
+                Ok(err_file) => (Stdio::from(file), Stdio::from(err_file)),
+                Err(_) => (Stdio::from(file), Stdio::null()),
+            }
+        }
+        Err(_) => (Stdio::null(), Stdio::null()),
+    }
+}
+
 fn spawn_backend_if_needed(state: &DesktopState) {
     if is_port_listening(state.backend_port) {
         return;
     }
 
     let Some(server_entry) = find_server_entry(&state.resource_dir) else {
-        eprintln!("[GoWa Studio Desktop] dist/server.cjs tidak ditemukan di resource_dir.");
+        let msg = format!(
+            "[GoWa Studio Desktop] dist/server.cjs tidak ditemukan di resource_dir ({}).",
+            state.resource_dir.display()
+        );
+        eprintln!("{msg}");
+        append_backend_log_line(&state.app_data_dir, &msg);
         return;
     };
 
@@ -168,8 +222,12 @@ fn spawn_backend_if_needed(state: &DesktopState) {
     let data_dir = state.app_data_dir.join("data");
     let _ = fs::create_dir_all(&data_dir);
 
+    let (stdout_cfg, stderr_cfg) =
+        open_backend_log_stdio(&state.app_data_dir, state.backend_port, &node_bin, &server_entry);
+
     let mut cmd = Command::new(&node_bin);
     cmd.arg(&server_entry)
+        .env("NODE_ENV", "production")
         .env("PORT", state.backend_port.to_string())
         .env("GOWA_STUDIO_DESKTOP", "1")
         .env("GOWA_STUDIO_DATA_DIR", &data_dir)
@@ -181,8 +239,8 @@ fn spawn_backend_if_needed(state: &DesktopState) {
         .env("GOWA_STUDIO_WAHA_DIR", &waha_bundle_dir)
         .env("WAHA_BUNDLE_DIR", &waha_bundle_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(stdout_cfg)
+        .stderr(stderr_cfg);
 
     if let Some(parent_dir) = server_entry.parent().and_then(|p| p.parent()) {
         if parent_dir.exists() {
@@ -201,7 +259,26 @@ fn spawn_backend_if_needed(state: &DesktopState) {
             let _ = wait_for_backend_tcp(state.backend_port, 8000);
         }
         Err(err) => {
-            eprintln!("[GoWa Studio Desktop] Gagal menjalankan backend Node: {err}");
+            let msg = format!("[GoWa Studio Desktop] Gagal menjalankan backend Node: {err}");
+            eprintln!("{msg}");
+            append_backend_log_line(&state.app_data_dir, &msg);
+        }
+    }
+}
+
+fn trigger_loopback_post(port: u16, path: &str, read_timeout_secs: u64) {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(read_timeout_secs)));
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        if stream.write_all(req.as_bytes()).is_ok() {
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Write);
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
         }
     }
 }
@@ -211,14 +288,43 @@ fn kill_backend(state: &DesktopState) {
         if let Some(mut child) = guard.take() {
             #[cfg(windows)]
             {
+                // Request graceful WAHA + GOWS stop before forcefully terminating the process tree
+                trigger_loopback_post(state.backend_port, "/api/desktop/engine/stop", 3);
                 let pid = child.id().to_string();
                 let mut kill_cmd = Command::new("taskkill");
                 kill_cmd.args(["/F", "/T", "/PID", &pid]);
                 kill_cmd.creation_flags(CREATE_NO_WINDOW);
                 let _ = kill_cmd.status();
+                let _ = child.kill();
+                let _ = child.wait();
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            #[cfg(not(windows))]
+            {
+                // Send SIGTERM first so Express runs graceful shutdown (stops WAHA + GOWS + flushes writes)
+                let pid = child.id().to_string();
+                let _ = Command::new("kill")
+                    .args(["-TERM", &pid])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+
+                let mut exited = false;
+                for _ in 0..50 {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            exited = true;
+                            break;
+                        }
+                        Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                        Err(_) => break,
+                    }
+                }
+                if !exited {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
         }
     }
 }
@@ -256,15 +362,7 @@ fn open_os_target(target: &Path) -> Result<(), String> {
 }
 
 fn trigger_waha_restart_via_loopback(port: u16) {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-        let req = format!(
-            "POST /api/desktop/engine/restart HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        let _ = stream.write_all(req.as_bytes());
-        let _ = stream.flush();
-    }
+    trigger_loopback_post(port, "/api/desktop/engine/restart", 5);
 }
 
 fn show_main_window(app: &AppHandle) {
@@ -273,6 +371,73 @@ fn show_main_window(app: &AppHandle) {
         let _ = window.show();
         let _ = window.set_focus();
     }
+}
+
+fn setup_system_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show_item = MenuItem::with_id(app, "show", "Buka GoWa Studio", true, None::<&str>)?;
+    let restart_item = MenuItem::with_id(
+        app,
+        "restart_engine",
+        "Restart WAHA Engine",
+        true,
+        None::<&str>,
+    )?;
+    let open_data_item =
+        MenuItem::with_id(app, "open_data", "Buka Folder Data", true, None::<&str>)?;
+    let separator = PredefinedMenuItem::separator(app)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Keluar Total", true, None::<&str>)?;
+
+    let tray_menu = Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &restart_item,
+            &open_data_item,
+            &separator,
+            &quit_item,
+        ],
+    )?;
+
+    let mut tray_builder = TrayIconBuilder::with_id("gowa-studio-tray")
+        .menu(&tray_menu)
+        .tooltip("GoWa Studio Desktop — WAHA GOWS Suite 24/7")
+        .show_menu_on_left_click(false)
+        .on_menu_event(move |app_handle, event| match event.id.as_ref() {
+            "show" => show_main_window(app_handle),
+            "restart_engine" => {
+                let port = DEFAULT_BACKEND_PORT;
+                std::thread::spawn(move || {
+                    trigger_waha_restart_via_loopback(port);
+                });
+            }
+            "open_data" => {
+                let state = app_handle.state::<DesktopState>();
+                let _ = open_os_target(&state.app_data_dir);
+            }
+            "quit" => {
+                let state = app_handle.state::<DesktopState>();
+                kill_backend(&state);
+                app_handle.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        tray_builder = tray_builder.icon(icon);
+    }
+
+    tray_builder.build(app)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -318,7 +483,6 @@ pub fn run() {
 
             let _ = fs::create_dir_all(&app_data_dir);
             let _ = fs::create_dir_all(app_data_dir.join("data"));
-            let _ = fs::create_dir_all(app_data_dir.join("waha-sessions"));
             let _ = fs::create_dir_all(app_data_dir.join("extension"));
 
             let desktop_state = DesktopState {
@@ -326,6 +490,7 @@ pub fn run() {
                 app_data_dir: app_data_dir.clone(),
                 resource_dir,
                 backend_port: DEFAULT_BACKEND_PORT,
+                tray_available: Arc::new(AtomicBool::new(false)),
             };
 
             app.manage(desktop_state.clone());
@@ -335,77 +500,33 @@ pub fn run() {
                 spawn_backend_if_needed(&bg_state);
             });
 
-            let show_item = MenuItem::with_id(app, "show", "Buka GoWa Studio", true, None::<&str>)?;
-            let restart_item = MenuItem::with_id(
-                app,
-                "restart_engine",
-                "Restart WAHA Engine",
-                true,
-                None::<&str>,
-            )?;
-            let open_data_item =
-                MenuItem::with_id(app, "open_data", "Buka Folder Data", true, None::<&str>)?;
-            let separator = PredefinedMenuItem::separator(app)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Keluar Total", true, None::<&str>)?;
-
-            let tray_menu = Menu::with_items(
-                app,
-                &[
-                    &show_item,
-                    &restart_item,
-                    &open_data_item,
-                    &separator,
-                    &quit_item,
-                ],
-            )?;
-
-            let mut tray_builder = TrayIconBuilder::with_id("gowa-studio-tray")
-                .menu(&tray_menu)
-                .tooltip("GoWa Studio Desktop — WAHA GOWS Suite 24/7")
-                .show_menu_on_left_click(false)
-                .on_menu_event(move |app_handle, event| match event.id.as_ref() {
-                    "show" => show_main_window(app_handle),
-                    "restart_engine" => {
-                        let port = DEFAULT_BACKEND_PORT;
-                        std::thread::spawn(move || {
-                            trigger_waha_restart_via_loopback(port);
-                        });
-                    }
-                    "open_data" => {
-                        let state = app_handle.state::<DesktopState>();
-                        let _ = open_os_target(&state.app_data_dir);
-                    }
-                    "quit" => {
-                        let state = app_handle.state::<DesktopState>();
-                        kill_backend(&state);
-                        app_handle.exit(0);
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        show_main_window(tray.app_handle());
-                    }
-                });
-
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
-            }
-
-            tray_builder.build(app)?;
+            let tray_ok = match setup_system_tray(app) {
+                Ok(()) => true,
+                Err(err) => {
+                    let msg = format!(
+                        "[GoWa Studio Desktop] Peringatan: System tray tidak tersedia ({err}), lanjut tanpa tray."
+                    );
+                    eprintln!("{msg}");
+                    append_backend_log_line(&app_data_dir, &msg);
+                    false
+                }
+            };
+            desktop_state.tray_available.store(tray_ok, Ordering::Relaxed);
 
             Ok(())
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
                 if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+                    let has_tray = window
+                        .app_handle()
+                        .try_state::<DesktopState>()
+                        .map(|s| s.tray_available.load(Ordering::Relaxed))
+                        .unwrap_or(false);
+                    if has_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
                 }
             }
         })

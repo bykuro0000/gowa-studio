@@ -1,6 +1,6 @@
 import { Note } from '../types';
 import { getLocalDateString, safeJsonParse, sanitizeAndValidateNote } from './security';
-import { getApiBaseUrl } from './apiConfig';
+import { getApiBaseUrl, isDesktopTauriRuntime } from './apiConfig';
 
 const STORAGE_KEY = 'chrome_quick_notes_v1';
 const MAX_STORED_NOTES = 500;
@@ -21,12 +21,13 @@ export const isChromeExtension = (): boolean => {
 };
 
 /**
- * Returns true only when running against a local Express/Vite dev host
+ * Returns true when running against a local Express/Vite dev host or Tauri Desktop runtime
  * (skips /api/notes/* probes on static HTTPS hosting and Chrome Extension origins).
  */
 export function shouldProbeNotesBackend(): boolean {
   if (typeof window === 'undefined') return false;
   if (isChromeExtension()) return false;
+  if (isDesktopTauriRuntime()) return true;
   const host = window.location.hostname;
   return host === 'localhost' || host === '127.0.0.1';
 }

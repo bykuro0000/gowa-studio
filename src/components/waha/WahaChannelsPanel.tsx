@@ -148,19 +148,36 @@ export const WahaChannelsPanel: React.FC<WahaChannelsPanelProps> = ({
       onShowToast('Aktifkan Desktop Daemon 24/7 untuk menjadwalkan post Channel.', 'error');
       return;
     }
+    const channelId = selectedChannelId.trim();
+    if (!channelId) {
+      onShowToast('Pilih atau masukkan ID Channel (@newsletter) tujuan terlebih dahulu.', 'error');
+      return;
+    }
+    if (!postText.trim() && !postMediaUrl.trim()) {
+      onShowToast('Isi pesan atau URL media terlebih dahulu sebelum menjadwalkan.', 'error');
+      return;
+    }
     const ts = postScheduleAt ? new Date(postScheduleAt).getTime() : Date.now() + 60000;
-    await createServerScheduledPost({
-      targetKind: 'channel',
-      session: activeSession,
-      channelId: selectedChannelId.trim(),
-      mediaType: postMediaUrl.trim() ? 'image' : 'text',
-      text: postText.trim(),
-      mediaUrl: postMediaUrl.trim() || undefined,
-      scheduledAt: ts,
-    });
-    onShowToast('Post Channel dijadwalkan di Daemon 24/7!', 'success');
-    setPostText('');
-    setPostMediaUrl('');
+    if (!Number.isFinite(ts) || ts <= 0) {
+      onShowToast('Format waktu jadwal tidak valid.', 'error');
+      return;
+    }
+    try {
+      await createServerScheduledPost({
+        targetKind: 'channel',
+        session: activeSession,
+        channelId,
+        mediaType: postMediaUrl.trim() ? 'image' : 'text',
+        text: postText.trim(),
+        mediaUrl: postMediaUrl.trim() || undefined,
+        scheduledAt: ts,
+      });
+      onShowToast('Post Channel dijadwalkan di Daemon 24/7!', 'success');
+      setPostText('');
+      setPostMediaUrl('');
+    } catch (err: any) {
+      onShowToast(err?.message || 'Gagal menjadwalkan post Channel di Daemon 24/7.', 'error');
+    }
   };
 
   const handlePreview = async (id: string) => {

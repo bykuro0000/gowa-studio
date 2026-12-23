@@ -3,6 +3,18 @@
 All notable changes to **GoWa Studio** are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-23
+
+### Security
+- **Strict Origin & Pairing Boundary (`server/desktopRoutes.ts`)**: Replaced prefix origin matching with strict `URL` parsing (blocking spoofed origins like `http://localhost.evil.com`), restricted pairing approval/management and extension ZIP extraction strictly to local Desktop origins, hid `webhookSecret` from unpaired `chrome-extension://` requests, and blocked non-Desktop `*PathOverride` mutations.
+- **Dynamic Desktop Webhook HMAC (`server.ts`)**: `/api/waha/webhook` and `/api/health` now dynamically read `loadDesktopEngineConfig().webhookSecret` in Desktop mode when `WAHA_WEBHOOK_SECRET` is unset.
+- **Expanded Secret Redaction (`server/desktopEngineManager.ts`)**: Masked WAHA Dashboard and Swagger password patterns in engine logs.
+
+### Fixed
+- **Tauri Desktop Lifecycle & Packaging (`src-tauri/src/lib.rs`, `src-tauri/tauri.conf.json`)**: Passed `NODE_ENV=production` to the spawned backend, redirected backend stdout/stderr to `backend.log`, implemented graceful shutdown (`SIGTERM` + wait before `SIGKILL` on Unix; loopback engine stop before `taskkill` on Windows), added non-panic guard when system tray is unavailable on headless Linux, updated `.deb` dependency to `libvips42t64 | libvips42`, and removed duplicate default bundler dependencies.
+- **WAHA `GOWS` Engine Manager & Headless Installer (`server/desktopEngineManager.ts`, `scripts/install-linux-headless.sh`)**: Persisted sessions via `WAHA_LOCAL_STORE_BASE_DIR`, disabled auto-downloading GOWS (`WAHA_GOWS_PATH=""`), increased readiness timeout to 30s with `startInFlight` mutex and process-identity guards, forwarded GOWS full-sync & proxy env vars, added Windows Defender retry on atomic file rename, and updated `install-linux-headless.sh` for standalone `.deb` installs.
+- **Frontend Theme, Proxy & Sync UX (`src/index.css`, `src/utils/*`, `src/components/waha/*`)**: Scoped Tailwind v4 `dark:` variant to `.theme-dark`, fixed Tauri Windows notes backend probing, eliminated redundant 3x retries on HTML 502 proxy errors, auto-synced local WAHA API keys & reconnect polling in Desktop Hub / Automation panels, and hardened scheduled channel post validation.
+
 ## [1.0.0] - 2026-12-21
 
 ### Added

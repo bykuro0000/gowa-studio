@@ -5,6 +5,7 @@ import os from 'os';
 import path from 'path';
 import JSZip from 'jszip';
 import {
+  atomicRenameSyncWithRetry,
   clearDesktopEngineLogs,
   detectBundledAssets,
   getBackendPort,
@@ -96,7 +97,7 @@ function savePairedDevices(devices: PairedDeviceRecord[]): void {
   const p = getPairedDevicesPath();
   const tmp = `${p}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(devices.slice(0, 50), null, 2), 'utf-8');
-  fs.renameSync(tmp, p);
+  atomicRenameSyncWithRetry(tmp, p);
 }
 
 function pruneExpiredPairings(): void {
@@ -131,28 +132,67 @@ function isLoopbackAddress(ip: string | undefined): boolean {
   );
 }
 
-function isTrustedOriginOrNoOrigin(req: express.Request): boolean {
+function isDesktopLocalOriginOrNoOrigin(req: express.Request): boolean {
   const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
   if (!origin) return true;
-  const low = origin.toLowerCase();
+  try {
+    const parsed = new URL(origin);
+    const proto = parsed.protocol.toLowerCase();
+    const host = parsed.hostname.toLowerCase();
+    if (proto === 'tauri:') {
+      return true;
+    }
+    if (proto === 'http:' || proto === 'https:') {
+      return host === '127.0.0.1' || host === 'localhost' || host === 'tauri.localhost';
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function isChromeExtensionOrigin(req: express.Request): boolean {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (!origin) return false;
+  try {
+    const parsed = new URL(origin);
+    return (
+      parsed.protocol.toLowerCase() === 'chrome-extension:' &&
+      /^[a-z0-9]{16,64}$/i.test(parsed.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedOriginOrNoOrigin(req: express.Request): boolean {
+  return isDesktopLocalOriginOrNoOrigin(req) || isChromeExtensionOrigin(req);
+}
+
+function isDesktopLocalRequest(req: express.Request): boolean {
   return (
-    low.startsWith('http://127.0.0.1') ||
-    low.startsWith('http://localhost') ||
-    low.startsWith('https://127.0.0.1') ||
-    low.startsWith('https://localhost') ||
-    low.startsWith('tauri://') ||
-    low.startsWith('http://tauri.localhost') ||
-    low.startsWith('https://tauri.localhost') ||
-    low.startsWith('chrome-extension://')
+    isLoopbackAddress(req.ip || req.socket?.remoteAddress) &&
+    isDesktopLocalOriginOrNoOrigin(req)
   );
 }
 
-function canReadSensitiveDesktopConfig(req: express.Request): boolean {
+function hasValidPairToken(req: express.Request): boolean {
   const pairToken = String(req.headers['x-pair-token'] || '').trim();
-  if (pairToken && verifyPairToken(pairToken)) {
+  return Boolean(pairToken && verifyPairToken(pairToken));
+}
+
+function canReadSensitiveDesktopConfig(req: express.Request): boolean {
+  if (hasValidPairToken(req)) {
     return true;
   }
   return isLoopbackAddress(req.ip || req.socket?.remoteAddress) && isTrustedOriginOrNoOrigin(req);
+}
+
+function canControlDesktopEngine(req: express.Request): boolean {
+  if (hasValidPairToken(req)) {
+    return true;
+  }
+  return isDesktopLocalRequest(req);
 }
 
 export function createDesktopAndAutomationRouter(): Router {
@@ -194,22 +234,43 @@ export function createDesktopAndAutomationRouter(): Router {
     }
     const cfg = loadDesktopEngineConfig();
     const port = getBackendPort();
+    const isUnpairedExt = isChromeExtensionOrigin(req) && !hasValidPairToken(req);
+    const exposedConfig = isUnpairedExt ? { ...cfg, webhookSecret: '' } : cfg;
     res.json({
       ok: true,
-      config: cfg,
+      config: exposedConfig,
       wahaUrl: `http://127.0.0.1:${cfg.wahaPort}`,
       backendUrl: `http://127.0.0.1:${port}`,
     });
   });
 
   router.post('/desktop/engine/config', async (req, res) => {
-    if (!canReadSensitiveDesktopConfig(req)) {
+    if (!canControlDesktopEngine(req)) {
       return res.status(403).json({
         ok: false,
-        error: 'Perubahan konfigurasi engine hanya diizinkan dari Desktop lokal.',
+        error: 'Perubahan konfigurasi engine hanya diizinkan dari Desktop lokal atau Ekstensi ter-pairing.',
       });
     }
-    const updated = saveDesktopEngineConfig(req.body || {});
+
+    const body = req.body && typeof req.body === 'object' ? { ...req.body } : {};
+    if (!isDesktopLocalRequest(req)) {
+      const currentCfg = loadDesktopEngineConfig();
+      const overrideKeys = ['enginePathOverride', 'gowsPathOverride', 'ffmpegPathOverride'] as const;
+      for (const key of overrideKeys) {
+        if (key in body) {
+          const incomingVal = typeof body[key] === 'string' ? body[key].trim() : '';
+          if (incomingVal !== (currentCfg[key] || '')) {
+            return res.status(403).json({
+              ok: false,
+              error: 'Perubahan override path biner hanya diizinkan dari aplikasi Desktop lokal.',
+            });
+          }
+          delete body[key];
+        }
+      }
+    }
+
+    const updated = saveDesktopEngineConfig(body);
     const status = await getDesktopEngineStatus();
     res.json({
       ok: true,
@@ -218,32 +279,68 @@ export function createDesktopAndAutomationRouter(): Router {
     });
   });
 
-  router.post('/desktop/engine/start', async (_req, res) => {
+  router.post('/desktop/engine/start', async (req, res) => {
+    if (!canControlDesktopEngine(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Kontrol engine WAHA hanya diizinkan dari Desktop lokal atau Ekstensi ter-pairing.',
+      });
+    }
     const status = await startWahaEngine();
     res.json({ ok: true, status });
   });
 
-  router.post('/desktop/engine/stop', async (_req, res) => {
+  router.post('/desktop/engine/stop', async (req, res) => {
+    if (!canControlDesktopEngine(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Kontrol engine WAHA hanya diizinkan dari Desktop lokal atau Ekstensi ter-pairing.',
+      });
+    }
     const status = await stopWahaEngine();
     res.json({ ok: true, status });
   });
 
-  router.post('/desktop/engine/restart', async (_req, res) => {
+  router.post('/desktop/engine/restart', async (req, res) => {
+    if (!canControlDesktopEngine(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Kontrol engine WAHA hanya diizinkan dari Desktop lokal atau Ekstensi ter-pairing.',
+      });
+    }
     const status = await restartWahaEngine();
     res.json({ ok: true, status });
   });
 
   router.get('/desktop/engine/logs', (req, res) => {
+    if (!canControlDesktopEngine(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Akses log engine hanya diizinkan dari Desktop lokal atau Ekstensi ter-pairing.',
+      });
+    }
     const limit = Number(req.query.limit) || 150;
     res.json({ ok: true, logs: getDesktopEngineLogs(limit) });
   });
 
-  router.delete('/desktop/engine/logs', (_req, res) => {
+  router.delete('/desktop/engine/logs', (req, res) => {
+    if (!canControlDesktopEngine(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Pembersihan log engine hanya diizinkan dari Desktop lokal atau Ekstensi ter-pairing.',
+      });
+    }
     clearDesktopEngineLogs();
     res.json({ ok: true });
   });
 
   router.post('/desktop/extension/extract', async (req, res) => {
+    if (!isDesktopLocalRequest(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Ekstraksi ekstensi ke disk hanya diizinkan dari aplikasi Desktop lokal.',
+      });
+    }
     try {
       const assets = detectBundledAssets();
       const zipPath = assets.extensionZip;
@@ -350,7 +447,13 @@ export function createDesktopAndAutomationRouter(): Router {
     });
   });
 
-  router.get('/desktop/pair/pending', (_req, res) => {
+  router.get('/desktop/pair/pending', (req, res) => {
+    if (!isDesktopLocalRequest(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Daftar permintaan pairing hanya dapat diakses dari Desktop lokal.',
+      });
+    }
     pruneExpiredPairings();
     const items = Array.from(pendingPairingMap.values())
       .filter((p) => p.status === 'pending')
@@ -367,6 +470,12 @@ export function createDesktopAndAutomationRouter(): Router {
   });
 
   router.post('/desktop/pair/approve', (req, res) => {
+    if (!isDesktopLocalRequest(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Persetujuan pairing hanya diizinkan dari aplikasi Desktop lokal.',
+      });
+    }
     pruneExpiredPairings();
     const requestId = String(req.body?.requestId || '').trim();
     const entry = pendingPairingMap.get(requestId);
@@ -414,6 +523,12 @@ export function createDesktopAndAutomationRouter(): Router {
   });
 
   router.post('/desktop/pair/reject', (req, res) => {
+    if (!isDesktopLocalRequest(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Penolakan pairing hanya diizinkan dari aplikasi Desktop lokal.',
+      });
+    }
     pruneExpiredPairings();
     const requestId = String(req.body?.requestId || '').trim();
     const entry = pendingPairingMap.get(requestId);
@@ -449,7 +564,13 @@ export function createDesktopAndAutomationRouter(): Router {
     });
   });
 
-  router.get('/desktop/pair/devices', (_req, res) => {
+  router.get('/desktop/pair/devices', (req, res) => {
+    if (!isDesktopLocalRequest(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Daftar perangkat ter-pairing hanya dapat diakses dari Desktop lokal.',
+      });
+    }
     const devices = loadPairedDevices().map((d) => ({
       id: d.id,
       deviceName: d.deviceName,
@@ -462,6 +583,12 @@ export function createDesktopAndAutomationRouter(): Router {
   });
 
   router.delete('/desktop/pair/devices/:id', (req, res) => {
+    if (!isDesktopLocalRequest(req)) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Pencabutan perangkat hanya diizinkan dari aplikasi Desktop lokal.',
+      });
+    }
     const devices = loadPairedDevices();
     const next = devices.filter((d) => d.id !== req.params.id);
     if (next.length === devices.length) {

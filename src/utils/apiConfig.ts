@@ -37,7 +37,7 @@ export interface WahaConfig {
  * Returns true if running inside a real Chrome Extension context (protocol chrome-extension:)
  */
 export function isExtensionOrigin(): boolean {
-  return typeof window !== 'undefined' && window.location.protocol === 'chrome-extension:';
+  return typeof window !== 'undefined' && window.location?.protocol === 'chrome-extension:';
 }
 
 /**
@@ -58,8 +58,8 @@ export function isOnlineStaticOrExtensionRuntime(): boolean {
   if (isExtensionOrigin()) return true;
   if (isDesktopTauriRuntime()) return false;
   return (
-    window.location.protocol === 'https:' &&
-    !['localhost', '127.0.0.1'].includes(window.location.hostname)
+    window.location?.protocol === 'https:' &&
+    !['localhost', '127.0.0.1'].includes(window.location?.hostname || '')
   );
 }
 
@@ -101,7 +101,7 @@ export function getApiBaseUrl(): string {
     }
     return DEFAULT_BACKEND_URL;
   }
-  if (isDesktopTauriRuntime() && !window.location.origin.includes('127.0.0.1')) {
+  if (isDesktopTauriRuntime() && !(window.location?.origin || '').includes('127.0.0.1')) {
     return LOCAL_DESKTOP_BACKEND_URL;
   }
   return '';

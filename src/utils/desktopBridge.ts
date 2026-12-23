@@ -279,6 +279,9 @@ export function resolveDesktopBackendUrl(explicitUrl?: string): string {
   if (explicitUrl && explicitUrl.trim()) {
     return explicitUrl.trim().replace(/\/+$/, '');
   }
+  if (isDesktopTauriRuntime()) {
+    return getApiBaseUrl() || LOCAL_DESKTOP_BACKEND_URL;
+  }
   const cfg = getWahaConfig();
   if (cfg.backendUrl && cfg.backendUrl.trim()) {
     return cfg.backendUrl.trim().replace(/\/+$/, '');
@@ -347,14 +350,15 @@ export async function probeLocalDesktopBackend(backendUrl?: string): Promise<{
   daemonRunning?: boolean;
 }> {
   try {
+    const resolvedBackendUrl = resolveDesktopBackendUrl(backendUrl);
     const res = await desktopFetch<{
       ok: boolean;
       desktopMode: boolean;
       engine: DesktopEngineStatusView;
       daemon: DaemonAutomationStateView;
     }>('/api/desktop/status', {
-      backendUrl: backendUrl || (isDesktopTauriRuntime() ? '' : LOCAL_DESKTOP_BACKEND_URL),
-      timeoutMs: 2000,
+      backendUrl: resolvedBackendUrl,
+      timeoutMs: 2500,
     });
     return {
       reachable: Boolean(res?.ok),
@@ -405,7 +409,7 @@ export async function controlDesktopEngine(
 ) {
   return desktopFetch<{ ok: boolean; status: DesktopEngineStatusView }>(
     `/api/desktop/engine/${action}`,
-    { method: 'POST', backendUrl, timeoutMs: 25000 }
+    { method: 'POST', backendUrl, timeoutMs: 45000 }
   );
 }
 
